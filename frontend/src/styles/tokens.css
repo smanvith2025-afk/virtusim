@@ -1,0 +1,59 @@
+/* VIRTUSIM // Industrial Engineering Design System Tokens
+   Siemens / ANSYS / NVIDIA Technical Visualization × High-End Data-Centre Architecture
+   Semantic state colours are shared identically across 3D, 2D, charts and timelines. */
+:root {
+  /* Deep Graphite, Charcoal & Midnight Navy Surfaces */
+  --bg: #080b11;
+  --bg-elev: #0d121c;
+  --panel: rgba(16, 22, 34, 0.94);
+  --panel-solid: #101622;
+  --panel-2: #151d2c;
+  --panel-3: #1b2538;
+  --glass: rgba(14, 20, 32, 0.84);
+
+  /* Precision Technical Hairlines & Steel Borders */
+  --line: #1e293b;
+  --line-strong: #2b3950;
+  --line-glow: rgba(56, 189, 248, 0.35);
+
+  /* Typography Hierarchy: Crisp White, Silver & Muted Grey */
+  --text: #f1f5f9;
+  --text-dim: #94a3b8;
+  --text-faint: #64748b;
+
+  /* Restrained Electric Blue/Cyan & Subtle Violet Accents */
+  --cyan: #38bdf8;
+  --cyan-bright: #22d3ee;
+  --cyan-dim: rgba(56, 189, 248, 0.12);
+  --violet: #8b5cf6;
+  --violet-dim: rgba(139, 92, 246, 0.14);
+
+  /* Semantic State Palette */
+  --st-idle: #64748b;
+  --st-executing: #22d3ee;
+  --st-switching: #8b5cf6;
+  --st-overloaded: #f59e0b;
+  --st-error: #ef4444;
+  --st-disabled: #374151;
+  --st-ok: #34d399;
+
+  /* Fonts */
+  --font-head: 'Space Grotesk', 'Inter', system-ui, sans-serif;
+  --font-ui: 'Inter', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'Cascadia Mono', monospace;
+
+  /* Radii & Layout Metrics */
+  --r-sm: 3px;
+  --r-md: 5px;
+  --r-lg: 8px;
+  --sidebar-w: 224px;
+  --statusbar-h: 48px;
+  --inspector-w: 336px;
+}
+
+@media (max-width: 1180px) {
+  :root {
+    --sidebar-w: 60px;
+    --inspector-w: 290px;
+  }
+}
