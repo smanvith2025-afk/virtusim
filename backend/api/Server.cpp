@@ -75,16 +75,34 @@ void applyCorsAndSecurityHeaders(const crow::request& req, crow::response& res, 
         res.set_header("Access-Control-Allow-Credentials", "true");
         res.set_header("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+        res.set_header("Access-Control-Max-Age", "600");
         res.set_header("Vary", "Origin");
     }
 }
 
 std::string buildSessionCookie(const std::string& token, int maxAgeSeconds, const ServerOptions& options) {
+    const std::string& sameSite = options.cookieSameSite;
+    const bool isNone = (sameSite == "None" || sameSite == "none");
+    const bool secureFlag = options.cookieSecure || isNone;
     std::string c = std::string(kSessionCookieName) + "=" + token + "; Path=/; HttpOnly; SameSite=" +
-                    options.cookieSameSite + "; Max-Age=" + std::to_string(maxAgeSeconds);
-    if (options.cookieSecure) c += "; Secure";
+                    (isNone ? std::string("None") : sameSite) + "; Max-Age=" + std::to_string(maxAgeSeconds);
+    if (secureFlag) c += "; Secure";
     return c;
 }
+
+struct CorsMiddleware {
+    struct context {};
+
+    const ServerOptions* options = nullptr;
+
+    void setOptions(const ServerOptions* opts) noexcept { options = opts; }
+
+    void before_handle(crow::request&, crow::response&, context&) {}
+
+    void after_handle(crow::request& req, crow::response& res, context&) {
+        if (options) applyCorsAndSecurityHeaders(req, res, *options);
+    }
+};
 
 crow::response makeJsonResponse(const crow::request& req,
                                 const ServerOptions& options,
@@ -196,7 +214,8 @@ int runHttpServer(const EngineConfig& engineConfig,
     auth::RateLimiter rateLimiter;
     SessionEngineRegistry registry(engineConfig, info, &db);
 
-    crow::SimpleApp app;
+    crow::App<CorsMiddleware> app;
+    app.get_middleware<CorsMiddleware>().setOptions(&options);
     app.loglevel(crow::LogLevel::Warning);
 
     struct ResolvedRequest {
@@ -269,7 +288,7 @@ int runHttpServer(const EngineConfig& engineConfig,
         return fromApiResponse(req, options, fn(*res->workspace, *res->auth));
     };
 
-    // ---- CORS Preflight -----------------------------------------------------
+    // ---- CORS Preflight Fallback --------------------------------------------
     CROW_ROUTE(app, "/api/<path>").methods(crow::HTTPMethod::Options)([&](const crow::request& req, std::string) {
         crow::response res(204);
         applyCorsAndSecurityHeaders(req, res, options);
@@ -976,6 +995,22 @@ int runHttpServer(const EngineConfig& engineConfig,
     });
     CROW_ROUTE(app, "/api/v1/security/audit").methods(crow::HTTPMethod::Get)([&](const crow::request& req) {
         return withWorkspace(req, false, [](UserWorkspace& ws, const auto&) { return ws.controller->securityAuditLog(); });
+    });
+
+    // ---- CORS Preflight (OPTIONS) -------------------------------------------
+    // Register explicit OPTIONS handlers so Crow parses request headers (Origin)
+    // instead of short-circuiting in handle_url() before headers are read.
+    CROW_ROUTE(app, "/").methods(crow::HTTPMethod::Options)([&](const crow::request& req) {
+        crow::response res(204);
+        res.manual_length_header = true;
+        applyCorsAndSecurityHeaders(req, res, options);
+        return res;
+    });
+    CROW_ROUTE(app, "/<path>").methods(crow::HTTPMethod::Options)([&](const crow::request& req, std::string) {
+        crow::response res(204);
+        res.manual_length_header = true;
+        applyCorsAndSecurityHeaders(req, res, options);
+        return res;
     });
 
     // ---- API 404 Catch-all --------------------------------------------------

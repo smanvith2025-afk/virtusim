@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -18,8 +20,24 @@ std::string envStr(const char* name, const std::string& fallback = "") {
 bool envBool(const char* name, bool fallback = false) {
     const char* v = std::getenv(name);
     if (!v || !*v) return fallback;
-    const std::string s(v);
-    return s == "1" || s == "true" || s == "TRUE" || s == "yes";
+    std::string s(v);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s == "1" || s == "true" || s == "yes";
+}
+
+bool envPresent(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v;
+}
+
+std::string normalizeOrigin(std::string origin) {
+    const auto first = origin.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = origin.find_last_not_of(" \t\r\n");
+    origin = origin.substr(first, last - first + 1);
+    while (!origin.empty() && origin.back() == '/') origin.pop_back();
+    if (origin == "*") return {};  // Never permit wildcard origin alongside credentials.
+    return origin;
 }
 
 }  // namespace
@@ -29,27 +47,38 @@ int main(int argc, char** argv) {
     virtusim::api::ServerOptions opts;
     std::string dbPath = envStr("VIRTUSIM_DB_PATH", "virtusim.db");
 
-    if (const std::string p = envStr("VIRTUSIM_PORT"); !p.empty()) {
-        opts.port = static_cast<std::uint16_t>(std::stoul(p));
+    const std::string portEnv = envStr("PORT", envStr("VIRTUSIM_PORT"));
+    if (!portEnv.empty()) {
+        opts.port = static_cast<std::uint16_t>(std::stoul(portEnv));
     }
+
+    const bool inRenderOrPortEnv = envPresent("RENDER") || envPresent("PORT");
     if (const std::string b = envStr("VIRTUSIM_BIND"); !b.empty()) {
         opts.bindAddress = b;
+    } else if (inRenderOrPortEnv) {
+        opts.bindAddress = "0.0.0.0";
     }
-    if (const std::string origins = envStr("VIRTUSIM_CORS_ORIGINS"); !origins.empty()) {
+
+    const std::string originsEnv = envStr("VIRTUSIM_CORS_ORIGINS", envStr("FRONTEND_ORIGIN", envStr("CORS_ORIGIN")));
+    if (!originsEnv.empty()) {
         opts.allowedOrigins.clear();
-        std::stringstream ss(origins);
+        std::stringstream ss(originsEnv);
         std::string item;
         while (std::getline(ss, item, ',')) {
-            const auto first = item.find_first_not_of(" \t");
-            if (first == std::string::npos) continue;
-            const auto last = item.find_last_not_of(" \t");
-            opts.allowedOrigins.push_back(item.substr(first, last - first + 1));
+            const std::string clean = normalizeOrigin(item);
+            if (!clean.empty()) opts.allowedOrigins.push_back(clean);
         }
     }
-    opts.cookieSecure = envBool("VIRTUSIM_COOKIE_SECURE", false);
-    if (const std::string ss = envStr("VIRTUSIM_COOKIE_SAMESITE"); !ss.empty()) {
-        opts.cookieSameSite = ss;
+
+    const std::string appEnv = envStr("VIRTUSIM_ENV", envStr("NODE_ENV"));
+    const bool isProduction = envPresent("RENDER") || appEnv == "production" || appEnv == "prod";
+    opts.cookieSecure = envBool("VIRTUSIM_COOKIE_SECURE", isProduction);
+    opts.cookieSameSite = envStr("VIRTUSIM_COOKIE_SAMESITE", isProduction ? "None" : "Lax");
+    if (opts.cookieSameSite == "None" || opts.cookieSameSite == "none") {
+        opts.cookieSameSite = "None";
+        opts.cookieSecure = true;  // Browsers reject SameSite=None without Secure.
     }
+
     if (const std::string ttl = envStr("VIRTUSIM_SESSION_TTL_HOURS"); !ttl.empty()) {
         opts.sessionTtlHours = std::max(1, std::stoi(ttl));
     }
@@ -125,6 +154,7 @@ int main(int argc, char** argv) {
         std::cout << "[virtusim] starting server v" << info.version
                   << " on " << opts.bindAddress << ":" << opts.port
                   << " db=" << info.databasePath << " schema=v" << info.schemaVersion
+                  << " cookie=" << opts.cookieSameSite << (opts.cookieSecure ? ";Secure" : "")
                   << (opts.allowAnonymousLocal ? " [anonymous-local-enabled]" : " [auth-required]") << "\n";
 
         return virtusim::api::runHttpServer(config, info, db, opts);

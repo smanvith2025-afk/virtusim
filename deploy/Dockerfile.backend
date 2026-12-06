@@ -1,7 +1,8 @@
 FROM ubuntu:22.04 AS builder
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake ninja-build libsodium-dev && rm -rf /var/lib/apt/lists/*
+    build-essential cmake ninja-build libsodium-dev curl ca-certificates unzip && \
+    rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 COPY CMakeLists.txt ./
@@ -9,23 +10,46 @@ COPY backend ./backend
 COPY database ./database
 COPY tests ./tests
 
+# Fetch pinned C++ dependencies if backend/third_party was excluded from Git.
+RUN set -eux; \
+    TP="/src/backend/third_party"; \
+    if [ ! -f "$TP/crow/include/crow.h" ]; then \
+      mkdir -p "$TP/_dl" "$TP/nlohmann/include/nlohmann"; \
+      curl -fsSL "https://github.com/CrowCpp/Crow/archive/refs/tags/v1.2.1.zip" -o "$TP/_dl/crow.zip"; \
+      unzip -q "$TP/_dl/crow.zip" -d "$TP/_dl"; \
+      mv "$TP/_dl/Crow-1.2.1" "$TP/crow"; \
+      curl -fsSL "https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-1-30-2.zip" -o "$TP/_dl/asio.zip"; \
+      unzip -q "$TP/_dl/asio.zip" -d "$TP/_dl"; \
+      mv "$TP/_dl/asio-asio-1-30-2" "$TP/asio"; \
+      curl -fsSL "https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip" -o "$TP/_dl/sqlite.zip"; \
+      unzip -q "$TP/_dl/sqlite.zip" -d "$TP/_dl"; \
+      mv "$TP/_dl/sqlite-amalgamation-3460100" "$TP/sqlite"; \
+      curl -fsSL "https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp" -o "$TP/nlohmann/include/nlohmann/json.hpp"; \
+      rm -rf "$TP/_dl"; \
+    fi
+
 RUN cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVIRTUSIM_BUILD_TESTS=OFF && \
     cmake --build /build --target virtusim_server -j
 
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libsodium23 sqlite3 curl && rm -rf /var/lib/apt/lists/* && \
+    libsodium23 sqlite3 curl ca-certificates && rm -rf /var/lib/apt/lists/* && \
     useradd -r -m -s /usr/sbin/nologin virtusim && \
     mkdir -p /var/lib/virtusim /var/backups/virtusim && \
     chown -R virtusim:virtusim /var/lib/virtusim /var/backups/virtusim
+
+ENV VIRTUSIM_BIND=0.0.0.0 \
+    VIRTUSIM_DB_PATH=/var/lib/virtusim/virtusim.db \
+    VIRTUSIM_COOKIE_SECURE=1 \
+    VIRTUSIM_COOKIE_SAMESITE=None
 
 COPY --from=builder /build/backend/virtusim_server /usr/local/bin/virtusim_server
 USER virtusim
 EXPOSE 18080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:18080/api/v1/ready || exit 1
+  CMD sh -c 'curl -fsS "http://127.0.0.1:${PORT:-18080}/api/v1/ready" || exit 1'
 
 ENTRYPOINT ["/usr/local/bin/virtusim_server"]
-CMD ["--bind", "0.0.0.0", "--port", "18080", "--db", "/var/lib/virtusim/virtusim.db", "--bootstrap-admin"]
+CMD []
