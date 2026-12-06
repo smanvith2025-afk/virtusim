@@ -1,8 +1,9 @@
 import type { PageId } from '../../app/pages';
 
 /** High-precision technical SVG architectural schematics for each Laboratory card. */
-export function LabSchematic({ id }: { id: PageId }) {
+export function LabSchematic({ id }: { id: PageId | string }) {
   switch (id) {
+    case 'overview':
     case 'command':
       return (
         <svg viewBox="0 0 360 156" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden>
@@ -48,6 +49,7 @@ export function LabSchematic({ id }: { id: PageId }) {
         </svg>
       );
 
+    case 'cpu':
     case 'cpu3d':
       return (
         <svg viewBox="0 0 360 156" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden>
@@ -148,6 +150,7 @@ export function LabSchematic({ id }: { id: PageId }) {
         </svg>
       );
 
+    case 'analytics':
     case 'history':
       return (
         <svg viewBox="0 0 360 156" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden>
@@ -209,6 +212,7 @@ export function LabSchematic({ id }: { id: PageId }) {
       );
 
     case 'security':
+    default:
       return (
         <svg viewBox="0 0 360 156" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden>
           <rect width="360" height="156" fill="#080c14" />

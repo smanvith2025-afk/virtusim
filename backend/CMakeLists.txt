@@ -15,8 +15,9 @@ target_include_directories(vs_json SYSTEM INTERFACE "${TP}/nlohmann/include")
 
 add_library(vs_crow INTERFACE)
 target_include_directories(vs_crow SYSTEM INTERFACE "${TP}/crow/include" "${TP}/asio/asio/include")
-target_compile_definitions(vs_crow INTERFACE ASIO_STANDALONE _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_definitions(vs_crow INTERFACE ASIO_STANDALONE)
 if(WIN32)
+  target_compile_definitions(vs_crow INTERFACE _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(vs_crow INTERFACE ws2_32 mswsock)
 endif()
 
@@ -43,9 +44,12 @@ add_library(virtusim_engine STATIC
   simulation/EventBus.cpp
   simulation/MemoryManager.cpp
   simulation/MigrationManager.cpp
+  simulation/NetworkManager.cpp
+  simulation/PagingManager.cpp
   simulation/Scheduler.cpp
   simulation/SecurityManager.cpp
   simulation/SimulationEngine.cpp
+  simulation/StorageManager.cpp
 )
 target_include_directories(virtusim_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(virtusim_engine PRIVATE vs_flags)
@@ -68,11 +72,26 @@ add_library(virtusim_persistence STATIC persistence/Database.cpp "${VS_EMBEDDED_
 target_include_directories(virtusim_persistence PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(virtusim_persistence PUBLIC vs_sqlite3 PRIVATE vs_flags)
 
+find_path(SODIUM_INCLUDE_DIR sodium.h)
+find_library(SODIUM_LIBRARY NAMES sodium libsodium)
+if(NOT SODIUM_INCLUDE_DIR OR NOT SODIUM_LIBRARY)
+  message(FATAL_ERROR "libsodium is required for Argon2id password hashing and CSPRNG tokens.")
+endif()
+
+add_library(virtusim_auth STATIC
+  auth/CryptoService.cpp
+  auth/RateLimiter.cpp
+  auth/AuthService.cpp
+)
+target_include_directories(virtusim_auth PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" SYSTEM "${SODIUM_INCLUDE_DIR}")
+target_link_libraries(virtusim_auth PUBLIC virtusim_persistence vs_json "${SODIUM_LIBRARY}" PRIVATE vs_flags)
+target_compile_definitions(virtusim_auth PUBLIC VIRTUSIM_HAS_LIBSODIUM=1)
+
 # ---------------------------------------------------------------------------
 # virtusim_api: transport-independent controller + JSON wire format
 # ---------------------------------------------------------------------------
-add_library(virtusim_api STATIC api/Serialization.cpp api/ApiController.cpp)
-target_link_libraries(virtusim_api PUBLIC virtusim_engine virtusim_persistence vs_json PRIVATE vs_flags)
+add_library(virtusim_api STATIC api/Serialization.cpp api/ApiController.cpp api/SessionEngineRegistry.cpp)
+target_link_libraries(virtusim_api PUBLIC virtusim_engine virtusim_persistence virtusim_auth vs_json PRIVATE vs_flags)
 
 # ---------------------------------------------------------------------------
 # virtusim_server: Crow HTTP/WebSocket adapter + entry point

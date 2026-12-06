@@ -39,6 +39,20 @@
 
 ---
 
-## Future Stages (Planned)
-- [ ] **Phase P6:** Memory Virtualization Lab (`GVA -> GPA -> HPA` EPT/NPT conceptual page tables, LRU TLB, page fault inspector).
-- [ ] **Phase P7:** Educational Pre-Copy VM Migration Lab + Security Center (isolation bounds, CPU quotas, audit log).
+## Completed Stages (11-Domain Platform)
+- [x] **Phase 1 & 2 — Warm Lavender-White Light Theme & Unified 11-Page Shell**:
+  - [x] Light-mode default (`#faf9fe` Lavender-White canvas, `#6d28d9` Violet accents, dark 3D optical chambers) with persistent light/dark mode switcher.
+  - [x] Authoritative 11-page taxonomy, breadcrumb/banner header (`LabPageHeader`), progressive disclosure tabs (`Interactive Lab`, `Concepts & Guide`, `Advanced & Logs`), mobile drawer navigation, and Vite manual vendor chunking.
+- [x] **Phase 3 — CPU & Hypervisor, VM Management & Scheduling (`SRTF` + Aging + Blocking)**:
+  - [x] Hypervisor Type-1/Type-2 & CPU virtualization modes (`TrapAndEmulate`, `BinaryTranslation`, `HardwareAssisted`), instruction trap simulator.
+  - [x] VM lifecycle states (`Starting`, `Suspended`), VM Snapshots/Restore/Clone/Resize, SecurityManager quota enforcement on provisioning/resizing, `WorkloadState::Blocked` + I/O unblock.
+  - [x] Added 6th scheduler (`SrtfScheduler` / `SRTF`) and starvation-preventing priority aging.
+- [x] **Phase 4 — Paging & Frame Management + Huge Pages (`PagingManager` & `MemoryManager`)**:
+  - [x] Implemented `PagingManager` (`FIFO`, `LRU`, `OPT`, `CLOCK` replacement, physical frame pool & per-VM quotas, working-set thrashing detection, ballooning, KSM deduplication, CoW break + TLB shootdown integration, internal/external fragmentation).
+  - [x] Added `2 MiB` huge pages walk-skip optimization, `shootdownTlb`, and Experiment 8 (`huge_pages_vs_4kb`).
+- [x] **Phase 5 — Migration Sync, Storage (`StorageManager`) & Network (`NetworkManager`)**:
+  - [x] Added `Cold`, `Warm`, `LivePreCopy`, `PostCopy` migration modes, destination host suitability recommender, and cross-domain activation sync (updating Security boundaries, shooting down TLB, re-anchoring Storage & Network hosts).
+  - [x] Implemented `StorageManager` (vDisks, thin/thick pool invariants, CoW snapshot tree, Emulated IDE vs Virtio-blk vs NVMe VFIO I/O paths) & `NetworkManager` (vSwitches, vNICs, VLAN 802.1Q isolation, packet hop tracer).
+- [x] **Phase 6 & 7 — Security Breach Vectors, Unified Analytics, Schema v4 & Full QA**:
+  - [x] Added `STORAGE_ACCESS` / `NETWORK_ACCESS` security probes, unified 11-domain Analytics + CSV/JSON exports, 6-algorithm SQLite comparison & schema v4 (`0004_paging_storage_network.sql`).
+  - [x] Verified with 85/85 GoogleTest unit/integration tests, 47/47 live E2E checks (`tests/e2e/smoke.mjs`), Windows MSVC build, and headless Chrome multi-viewport visual QA.

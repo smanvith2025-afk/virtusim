@@ -10,6 +10,7 @@ const ALGORITHMS: { id: SchedulerAlgorithm; label: string }[] = [
   { id: 'RoundRobin', label: 'Round Robin' },
   { id: 'Priority', label: 'Priority' },
   { id: 'SJF', label: 'SJF' },
+  { id: 'SRTF', label: 'SRTF' },
   { id: 'WeightedFair', label: 'Weighted Fair' },
 ];
 
@@ -253,7 +254,7 @@ function VmForm({ snap, disabled, run }: FormProps) {
   const [hostId, setHostId] = useState<number | ''>('');
   const [vcpus, setVcpus] = useState(2);
   const [ram, setRam] = useState('2048');
-  const effectiveHost = hostId === '' ? snap.hosts[0]?.id : hostId;
+  const effectiveHost = hostId !== '' && snap.hosts.some((h) => h.id === hostId) ? hostId : snap.hosts[0]?.id;
   const placeholder = `vm-${String(snap.vms.length + 1).padStart(2, '0')}`;
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -311,7 +312,7 @@ function WorkloadForm({ snap, disabled, run }: FormProps) {
   const [name, setName] = useState('');
   const [burst, setBurst] = useState('');
   const [arrival, setArrival] = useState('');
-  const effectiveVm = vmId === '' ? snap.vms[0]?.id : vmId;
+  const effectiveVm = vmId !== '' && snap.vms.some((v) => v.id === vmId) ? vmId : snap.vms[0]?.id;
   const placeholder = `job-${snap.workloads.length + 1}`;
   const submit = async (e: FormEvent) => {
     e.preventDefault();

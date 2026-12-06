@@ -89,7 +89,13 @@ json toJson(const VirtualMachine& vm, const Hypervisor& hv) {
             {"vcpus", vcpus}};
 }
 
-json toJson(const Workload& w) {
+json toJson(const Workload& w, const SchedulerConfig* schedCfg) {
+    int effectivePrio = w.priority;
+    if (schedCfg && schedCfg->agingEnabled && w.agingBoost > 0) {
+        effectivePrio = schedCfg->higherNumberHigherPriority
+                            ? std::min(99, w.priority + static_cast<int>(w.agingBoost))
+                            : std::max(0, w.priority - static_cast<int>(w.agingBoost));
+    }
     return {{"id", w.id},
             {"vmId", w.vmId},
             {"targetVcpuId", optId(w.targetVcpuId)},
@@ -101,8 +107,12 @@ json toJson(const Workload& w) {
             {"remainingTicks", w.remainingTicks},
             {"executedTicks", w.executedTicks()},
             {"priority", w.priority},
+            {"effectivePriority", effectivePrio},
+            {"agingBoost", w.agingBoost},
             {"weight", w.weight},
             {"burstFromRng", w.burstFromRng},
+            {"ioWaitTicksRemaining", w.ioWaitTicksRemaining},
+            {"blockedWaitTotalTicks", w.blockedWaitTotalTicks},
             {"vcpuId", optId(w.vcpuId)},
             {"firstRunTick", optU64(w.firstRunTick)},
             {"completionTick", optU64(w.completionTick)},
@@ -131,7 +141,9 @@ json toJson(const SchedulerConfig& cfg) {
             {"quantumTicks", cfg.quantumTicks},
             {"preemptive", cfg.preemptive},
             {"higherNumberHigherPriority", cfg.higherNumberHigherPriority},
-            {"contextSwitchOverheadTicks", cfg.contextSwitchOverheadTicks}};
+            {"contextSwitchOverheadTicks", cfg.contextSwitchOverheadTicks},
+            {"agingEnabled", cfg.agingEnabled},
+            {"agingIntervalTicks", cfg.agingIntervalTicks}};
 }
 
 json toJson(const ContextSwitchRecord& cs) {
@@ -214,6 +226,7 @@ json toJson(const SimulationMetrics& m) {
             {"completedWorkloads", m.completedWorkloads},
             {"runningWorkloads", m.runningWorkloads},
             {"readyWorkloads", m.readyWorkloads},
+            {"blockedWorkloads", m.blockedWorkloads},
             {"pendingWorkloads", m.pendingWorkloads},
             {"totalWorkloads", m.totalWorkloads},
             {"avgWaitingTicks", m.avgWaitingTicks},
@@ -225,6 +238,7 @@ json toJson(const SimulationMetrics& m) {
             {"throughputPerSec", m.throughputPerSec},
             {"throughputPer100Ticks", m.throughputPer100Ticks},
             {"jainFairnessIndex", m.jainFairnessIndex},
+            {"loadBalanceImbalancePct", m.loadBalanceImbalancePct},
             {"hosts", hosts},
             {"cores", cores},
             {"vcpus", vcpus}};
@@ -232,7 +246,14 @@ json toJson(const SimulationMetrics& m) {
 
 json toJson(const persistence::ExperimentRecord& r, bool includeState) {
     json out = {{"id", r.id},
+                {"ownerUserId", r.ownerUserId ? json(*r.ownerUserId) : json(nullptr)},
+                {"ownerEmail", r.ownerEmail},
+                {"ownerName", r.ownerName},
                 {"name", r.name},
+                {"description", r.description},
+                {"domain", r.domain},
+                {"engineVersion", r.engineVersion},
+                {"versionNumber", r.versionNumber},
                 {"seed", r.seed},
                 {"scheduler", r.scheduler},
                 {"timestepUs", r.timestepUs},
@@ -242,7 +263,9 @@ json toJson(const persistence::ExperimentRecord& r, bool includeState) {
                 {"workloads", parseOrObject(r.workloadsJson, json::array())},
                 {"results", parseOrObject(r.resultsJson, json::object())},
                 {"metrics", parseOrObject(r.metricsJson, json::object())},
-                {"createdAt", r.createdAt}};
+                {"createdAt", r.createdAt},
+                {"executedAt", r.executedAt},
+                {"updatedAt", r.updatedAt}};
     if (includeState) out["state"] = parseOrObject(r.stateJson, json::object());
     return out;
 }
@@ -266,7 +289,8 @@ json toJson(const MemoryConfig& cfg) {
             {"tlbHitLatencyNs", cfg.tlbHitLatencyNs},
             {"pageWalkLevelLatencyNs", cfg.pageWalkLevelLatencyNs},
             {"pageFaultPenaltyNs", cfg.pageFaultPenaltyNs},
-            {"autoAllocateOnFault", cfg.autoAllocateOnFault}};
+            {"autoAllocateOnFault", cfg.autoAllocateOnFault},
+            {"hugePagesEnabled", cfg.hugePagesEnabled}};
 }
 
 json toJson(const MemoryMetrics& m) {
@@ -281,6 +305,8 @@ json toJson(const MemoryMetrics& m) {
             {"eptViolations", m.eptViolations},
             {"tlbEvictions", m.tlbEvictions},
             {"tlbFlushes", m.tlbFlushes},
+            {"tlbShootdowns", m.tlbShootdowns},
+            {"hugePageHits", m.hugePageHits},
             {"totalLatencyNs", m.totalLatencyNs},
             {"averageLatencyNs", m.averageLatencyNs}};
 }
@@ -411,6 +437,7 @@ json toJson(const MigrationConfig& cfg) {
     return {{"vmId", cfg.vmId},
             {"sourceHostId", cfg.sourceHostId},
             {"destHostId", cfg.destHostId},
+            {"mode", toString(cfg.mode)},
             {"vmMemoryMiB", cfg.vmMemoryMiB},
             {"bandwidthMiBPerSec", cfg.bandwidthMiBPerSec},
             {"dirtyPageRateMiBPerSec", cfg.dirtyPageRateMiBPerSec},
@@ -477,6 +504,17 @@ json toJson(const MigrationSession& s) {
             {"metrics", toJson(s.metrics)},
             {"iterations", iters},
             {"timeline", tl}};
+}
+
+json toJson(const MigrationCandidateScore& c) {
+    return {{"hostId", c.hostId},
+            {"hostName", c.hostName},
+            {"eligible", c.eligible},
+            {"freeRamMiB", c.freeRamMiB},
+            {"freeCores", c.freeCores},
+            {"cpuUtilPct", c.cpuUtilPct},
+            {"score", c.score},
+            {"reason", c.reason}};
 }
 
 json migrationStateJson(const MigrationManager& mig) {
@@ -586,7 +624,7 @@ json snapshotJson(const SimulationEngine& engine) {
         if (!vm.deleted) vms.push_back(toJson(vm, engine.hypervisor()));
     }
     json workloads = json::array();
-    for (const auto& w : engine.workloads().all()) workloads.push_back(toJson(w));
+    for (const auto& w : engine.workloads().all()) workloads.push_back(toJson(w, &engine.schedulerConfig()));
     json switches = json::array();
     const auto& csList = engine.contextSwitches();
     const std::size_t csStart = csList.size() > 200 ? csList.size() - 200 : 0;
@@ -596,6 +634,31 @@ json snapshotJson(const SimulationEngine& engine) {
     const auto& tlList = engine.timeline();
     const std::size_t tlStart = tlList.size() > 600 ? tlList.size() - 600 : 0;
     for (std::size_t i = tlStart; i < tlList.size(); ++i) timeline.push_back(toJson(tlList[i]));
+
+    json vmSnapshots = json::array();
+    for (const auto& vs : engine.vmSnapshots()) {
+        vmSnapshots.push_back({{"id", vs.id},
+                               {"vmId", vs.vmId},
+                               {"label", vs.label},
+                               {"tick", vs.tick},
+                               {"timeUs", vs.timeUs},
+                               {"hostId", vs.hostId},
+                               {"vcpuCount", vs.vcpuCount},
+                               {"ramMiB", vs.ramMiB},
+                               {"capturedState", toString(vs.capturedState)},
+                               {"priority", vs.priority},
+                               {"weight", vs.weight}});
+    }
+
+    const auto& cv = engine.cpuVirtTelemetry();
+    std::size_t totalCoresCount = 0;
+    for (const auto& h : engine.hosts().hosts()) totalCoresCount += h.cores.size();
+    std::size_t totalVcpusCount = 0;
+    for (const auto& v : engine.hypervisor().vms())
+        if (!v.deleted) totalVcpusCount += v.vcpuIds.size();
+    const double overcommit = totalCoresCount == 0
+                                  ? 0.0
+                                  : static_cast<double>(totalVcpusCount) / static_cast<double>(totalCoresCount);
 
     const auto& cfg = engine.config();
     return {{"simulated", true},
@@ -623,15 +686,321 @@ json snapshotJson(const SimulationEngine& engine) {
               {"rngBurstMinTicks", cfg.rngBurstMinTicks},
               {"rngBurstMaxTicks", cfg.rngBurstMaxTicks},
               {"maxTicksPerStep", cfg.maxTicksPerStep}}},
+            {"cpuVirt",
+             {{"hypervisorType", toString(cv.hypervisorType)},
+              {"mode", toString(cv.mode)},
+              {"vmEntries", cv.vmEntries},
+              {"vmExits", cv.vmExits},
+              {"ringTraps", cv.ringTraps},
+              {"translatedBlocks", cv.translatedBlocks},
+              {"lastTrapInstruction", cv.lastTrapInstruction},
+              {"cpuOvercommitRatio", overcommit}}},
             {"hosts", hosts},
             {"vms", vms},
+            {"vmSnapshots", vmSnapshots},
             {"workloads", workloads},
             {"contextSwitches", switches},
             {"timeline", timeline},
             {"metrics", toJson(engine.computeMetrics())},
             {"memory", memoryStateJson(engine.memory())},
+            {"paging", pagingStateJson(engine.paging())},
             {"migration", migrationStateJson(engine.migration())},
+            {"storage", storageStateJson(engine.storage())},
+            {"network", networkStateJson(engine.network())},
             {"security", securityStateJson(engine.security())}};
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Paging & Frame Management JSON
+// ---------------------------------------------------------------------------
+
+json toJson(const PagingConfig& cfg) {
+    return {{"algorithm", toString(cfg.algorithm)},
+            {"frameCount", cfg.frameCount},
+            {"pageSizeKiB", cfg.pageSizeKiB},
+            {"avgObjectBytes", cfg.avgObjectBytes},
+            {"workingSetWindow", cfg.workingSetWindow},
+            {"hugePagesEnabled", cfg.hugePagesEnabled},
+            {"ksmAutoEnabled", cfg.ksmAutoEnabled}};
+}
+
+json toJson(const PagingMetrics& m) {
+    return {{"totalAccesses", m.totalAccesses},
+            {"pageHits", m.pageHits},
+            {"pageFaults", m.pageFaults},
+            {"hitRatio", m.hitRatio},
+            {"faultRate", m.faultRate},
+            {"evictions", m.evictions},
+            {"dirtyWritebacks", m.dirtyWritebacks},
+            {"swapIns", m.swapIns},
+            {"cowFaults", m.cowFaults},
+            {"ksmMergedPages", m.ksmMergedPages},
+            {"ksmFramesSaved", m.ksmFramesSaved},
+            {"balloonReclaimedFrames", m.balloonReclaimedFrames},
+            {"internalFragmentationPct", m.internalFragmentationPct},
+            {"externalFragmentationPct", m.externalFragmentationPct},
+            {"usedFrames", m.usedFrames},
+            {"freeFrames", m.freeFrames},
+            {"sharedFrames", m.sharedFrames},
+            {"swapUsed", m.swapUsed},
+            {"workingSetSize", m.workingSetSize},
+            {"thrashingDetected", m.thrashingDetected}};
+}
+
+json toJson(const PagingStepRecord& step) {
+    return {{"stepIndex", step.stepIndex},
+            {"tick", step.tick},
+            {"vmId", step.vmId},
+            {"vpn", step.vpn},
+            {"write", step.write},
+            {"hit", step.hit},
+            {"pageFault", step.pageFault},
+            {"swapIn", step.swapIn},
+            {"dirtyWriteback", step.dirtyWriteback},
+            {"cowBreak", step.cowBreak},
+            {"frameNumber", step.frameNumber},
+            {"evictedVmId", optId(step.evictedVmId)},
+            {"evictedVpn", optU64(step.evictedVpn)},
+            {"clockHandAfter", step.clockHandAfter},
+            {"workingSetSize", step.workingSetSize},
+            {"thrashing", step.thrashing},
+            {"algorithm", step.algorithm},
+            {"action", step.action},
+            {"explanation", step.explanation}};
+}
+
+json toJson(const PagingComparisonReport& rep) {
+    json runs = json::array();
+    for (const auto& r : rep.runs) {
+        json trace = json::array();
+        for (const auto& s : r.trace) trace.push_back(toJson(s));
+        runs.push_back({{"algorithm", r.algorithm},
+                        {"accesses", r.accesses},
+                        {"hits", r.hits},
+                        {"pageFaults", r.pageFaults},
+                        {"evictions", r.evictions},
+                        {"dirtyWritebacks", r.dirtyWritebacks},
+                        {"hitRatio", r.hitRatio},
+                        {"faultRate", r.faultRate},
+                        {"trace", trace}});
+    }
+    return {{"vmId", rep.vmId},
+            {"frameCount", rep.frameCount},
+            {"sequence", rep.sequence},
+            {"runs", runs},
+            {"summary", rep.summary}};
+}
+
+json pagingStateJson(const PagingManager& paging) {
+    json frames = json::array();
+    for (const auto& f : paging.frames()) {
+        json aliases = json::array();
+        for (const auto& a : f.sharedAliases) {
+            aliases.push_back({{"vmId", a.first}, {"vpn", a.second}});
+        }
+        frames.push_back({{"frameNumber", f.frameNumber},
+                          {"occupied", f.occupied},
+                          {"ownerVmId", optId(f.ownerVmId)},
+                          {"vpn", optU64(f.vpn)},
+                          {"referenced", f.referenced},
+                          {"dirty", f.dirty},
+                          {"hugePage", f.hugePage},
+                          {"cowShared", f.cowShared},
+                          {"refCount", f.refCount},
+                          {"loadedOrder", f.loadedOrder},
+                          {"lastAccessOrder", f.lastAccessOrder},
+                          {"loadedTick", f.loadedTick},
+                          {"contentHash", f.contentHash},
+                          {"sharedAliases", aliases}});
+    }
+
+    json swap = json::array();
+    for (const auto& s : paging.swapSlots()) {
+        swap.push_back({{"vmId", s.vmId},
+                        {"vpn", s.vpn},
+                        {"dirty", s.dirty},
+                        {"writebackCount", s.writebackCount},
+                        {"lastSwappedTick", s.lastSwappedTick}});
+    }
+
+    json quotas = json::array();
+    for (const auto& q : paging.quotas()) {
+        quotas.push_back({{"vmId", q.vmId},
+                          {"maxFrames", q.maxFrames},
+                          {"balloonInflatedFrames", q.balloonInflatedFrames},
+                          {"effectiveLimit", q.effectiveLimit()},
+                          {"residentFrames", q.residentFrames},
+                          {"dirtyFrames", q.dirtyFrames},
+                          {"cowSharedPages", q.cowSharedPages},
+                          {"swappedPages", q.swappedPages},
+                          {"workingSetSize", q.workingSetSize},
+                          {"thrashingDetected", q.thrashingDetected},
+                          {"pressurePct", q.pressurePct}});
+    }
+
+    json hist = json::array();
+    const auto& hList = paging.history();
+    const std::size_t hStart = hList.size() > 64 ? hList.size() - 64 : 0;
+    for (std::size_t i = hStart; i < hList.size(); ++i) hist.push_back(toJson(hList[i]));
+
+    return {{"simulated", true},
+            {"config", toJson(paging.config())},
+            {"clockHand", paging.clockHand()},
+            {"frames", frames},
+            {"swapSlots", swap},
+            {"quotas", quotas},
+            {"metrics", toJson(paging.metrics())},
+            {"history", hist},
+            {"lastComparison", paging.lastComparison() ? toJson(*paging.lastComparison()) : json(nullptr)}};
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5: Storage & Network Virtualization JSON
+// ---------------------------------------------------------------------------
+
+json toJson(const StorageIoRecord& rec) {
+    return {{"id", rec.id},
+            {"tick", rec.tick},
+            {"diskId", rec.diskId},
+            {"vmId", rec.vmId},
+            {"op", rec.op},
+            {"ioPath", rec.ioPath},
+            {"sizeKiB", rec.sizeKiB},
+            {"queueDepth", rec.queueDepth},
+            {"interruptsGenerated", rec.interruptsGenerated},
+            {"vmExitsTriggered", rec.vmExitsTriggered},
+            {"latencyUs", rec.latencyUs},
+            {"iops", rec.iops},
+            {"thinExpanded", rec.thinExpanded}};
+}
+
+json storageStateJson(const StorageManager& storage) {
+    const auto& pool = storage.pool();
+    json disks = json::array();
+    for (const auto& d : storage.disks()) {
+        disks.push_back({{"id", d.id},
+                         {"name", d.name},
+                         {"vmId", d.vmId},
+                         {"hostId", d.hostId},
+                         {"format", toString(d.format)},
+                         {"provisioning", toString(d.provisioning)},
+                         {"ioBackend", toString(d.ioBackend)},
+                         {"virtualSizeGiB", d.virtualSizeGiB},
+                         {"allocatedGiB", d.allocatedGiB},
+                         {"queueDepth", d.queueDepth},
+                         {"iommuDmaEnabled", d.iommuDmaEnabled},
+                         {"snapshotCount", d.snapshotCount},
+                         {"readOps", d.readOps},
+                         {"writeOps", d.writeOps},
+                         {"lastIops", d.lastIops},
+                         {"avgLatencyUs", d.avgLatencyUs},
+                         {"irqCount", d.irqCount},
+                         {"vmExitCount", d.vmExitCount}});
+    }
+    json snaps = json::array();
+    for (const auto& s : storage.snapshots()) {
+        snaps.push_back({{"id", s.id},
+                         {"diskId", s.diskId},
+                         {"parentSnapshotId", optId(s.parentSnapshotId)},
+                         {"label", s.label},
+                         {"deltaGiB", s.deltaGiB},
+                         {"createdTick", s.createdTick}});
+    }
+    json hist = json::array();
+    const auto& hList = storage.ioHistory();
+    const std::size_t hStart = hList.size() > 64 ? hList.size() - 64 : 0;
+    for (std::size_t i = hStart; i < hList.size(); ++i) hist.push_back(toJson(hList[i]));
+
+    const auto& m = storage.metrics();
+    return {{"simulated", true},
+            {"pool",
+             {{"totalCapacityGiB", pool.totalCapacityGiB},
+              {"thickAllocatedGiB", pool.thickAllocatedGiB},
+              {"thinUsedGiB", pool.thinUsedGiB},
+              {"usedPoolGiB", pool.usedPoolGiB()},
+              {"freePoolGiB", pool.freePoolGiB()},
+              {"virtualProvisionedGiB", pool.virtualProvisionedGiB},
+              {"overcommitRatio", pool.overcommitRatio}}},
+            {"disks", disks},
+            {"snapshots", snaps},
+            {"ioHistory", hist},
+            {"metrics",
+             {{"totalIoOps", m.totalIoOps},
+              {"totalReadOps", m.totalReadOps},
+              {"totalWriteOps", m.totalWriteOps},
+              {"totalInterrupts", m.totalInterrupts},
+              {"totalVmExitsForIo", m.totalVmExitsForIo},
+              {"totalDmaTransfers", m.totalDmaTransfers},
+              {"aggregateIops", m.aggregateIops},
+              {"averageLatencyUs", m.averageLatencyUs}}}};
+}
+
+json toJson(const PacketTraceRecord& rec) {
+    return {{"id", rec.id},
+            {"tick", rec.tick},
+            {"sourceNicId", rec.sourceNicId},
+            {"destNicId", rec.destNicId},
+            {"sourceVmId", rec.sourceVmId},
+            {"destVmId", rec.destVmId},
+            {"switchId", rec.switchId},
+            {"vlanId", rec.vlanId},
+            {"packetBytes", rec.packetBytes},
+            {"delivered", rec.delivered},
+            {"crossHost", rec.crossHost},
+            {"dropReason", rec.dropReason},
+            {"latencyUs", rec.latencyUs},
+            {"throughputMbps", rec.throughputMbps},
+            {"hops", rec.hops}};
+}
+
+json networkStateJson(const NetworkManager& network) {
+    json switches = json::array();
+    for (const auto& sw : network.switches()) {
+        switches.push_back({{"id", sw.id},
+                            {"name", sw.name},
+                            {"hostId", sw.hostId},
+                            {"forwardingMode", toString(sw.forwardingMode)},
+                            {"pathMode", toString(sw.pathMode)},
+                            {"vlanIsolationEnabled", sw.vlanIsolationEnabled},
+                            {"linkBandwidthMbps", sw.linkBandwidthMbps},
+                            {"baseLatencyUs", sw.baseLatencyUs},
+                            {"packetLossPct", sw.packetLossPct},
+                            {"utilizedMbps", sw.utilizedMbps},
+                            {"packetsRouted", sw.packetsRouted},
+                            {"packetsDropped", sw.packetsDropped}});
+    }
+    json vnics = json::array();
+    for (const auto& n : network.vnics()) {
+        vnics.push_back({{"id", n.id},
+                         {"name", n.name},
+                         {"vmId", n.vmId},
+                         {"hostId", n.hostId},
+                         {"switchId", n.switchId},
+                         {"macAddress", n.macAddress},
+                         {"vlanId", n.vlanId},
+                         {"linkUp", n.linkUp},
+                         {"srIovVf", n.srIovVf},
+                         {"txPackets", n.txPackets},
+                         {"rxPackets", n.rxPackets},
+                         {"droppedPackets", n.droppedPackets}});
+    }
+    json hist = json::array();
+    const auto& pList = network.packetHistory();
+    const std::size_t pStart = pList.size() > 64 ? pList.size() - 64 : 0;
+    for (std::size_t i = pStart; i < pList.size(); ++i) hist.push_back(toJson(pList[i]));
+
+    const auto& m = network.metrics();
+    return {{"simulated", true},
+            {"switches", switches},
+            {"vnics", vnics},
+            {"packetHistory", hist},
+            {"metrics",
+             {{"totalPackets", m.totalPackets},
+              {"deliveredPackets", m.deliveredPackets},
+              {"droppedPackets", m.droppedPackets},
+              {"deliveryRatio", m.deliveryRatio},
+              {"averageLatencyUs", m.averageLatencyUs},
+              {"aggregateThroughputMbps", m.aggregateThroughputMbps}}}};
 }
 
 }  // namespace virtusim::api

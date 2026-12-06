@@ -18,8 +18,10 @@ const char* toString(CoreState s) noexcept {
 const char* toString(VmState s) noexcept {
     switch (s) {
         case VmState::Created: return "created";
+        case VmState::Starting: return "starting";
         case VmState::Running: return "running";
         case VmState::Paused: return "paused";
+        case VmState::Suspended: return "suspended";
         case VmState::Stopped: return "stopped";
         case VmState::Migrating: return "migrating";
         case VmState::Error: return "error";
@@ -48,6 +50,7 @@ const char* toString(WorkloadState s) noexcept {
         case WorkloadState::Pending: return "pending";
         case WorkloadState::Ready: return "ready";
         case WorkloadState::Running: return "running";
+        case WorkloadState::Blocked: return "blocked";
         case WorkloadState::Completed: return "completed";
     }
     return "unknown";

@@ -1,0 +1,12 @@
+# Research and Reference Bibliography — VIRTUSIM
+
+This document records the primary systems engineering texts, CPU scheduling theory, x86 hardware virtualization manuals, and security cryptography standards referenced in VIRTUSIM's deterministic models and security implementation.
+
+1. **Silberschatz, A., Galvin, P. B., & Gagne, G.** *Operating System Concepts* (10th ed.). Wiley. — Foundation for FCFS, SJF, SRTF, Priority, Round Robin, multi-level page tables, FIFO/LRU/OPT/Clock replacement, and Belady's anomaly reference traces.
+2. **Tanenbaum, A. S., & Bos, H.** *Modern Operating Systems* (4th ed.). Pearson. — Waiting, turnaround, response time definitions, context-switch overhead modeling, and thrashing / working-set window bounds (`W`).
+3. **Waldspurger, C. A.** (2002). *Memory Resource Management in VMware ESX Server*. ACM SIGOPS Operating Systems Review (OSDI '02). — Ballooning quotas, content-based page sharing (KSM / zero-page deduplication), and proportional share fairness (`WeightedFair`).
+4. **Clark, C., Fraser, K., Hand, S., Hansen, J. G., Jul, E., Limpach, C., Pratt, I., & Warfield, A.** (2005). *Live Migration of Virtual Machines*. NSDI '05. — Iterative pre-copy dirty-page convergence (`dirtyPageRate < bandwidth`), stop-and-copy downtime threshold, and post-copy fault recovery.
+5. **Intel Corporation.** *Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3C: System Programming Guide, Part 3* (VMX & Extended Page Tables). — 4-level guest page walk + 2D EPT translation, EPT permission violations (`R/W/X`), and TLB ASID/VPID flushing semantics.
+6. **Jain, R., Chiu, D.-M., & Hawe, W.** (1984). *A Quantitative Measure of Fairness and Discrimination for Resource Allocation in Shared Computer Systems*. DEC Research Report TR-301. — Jain's fairness index formula $J(x) = (\sum x_i)^2 / (n \sum x_i^2)$ used in `MetricsCollector`.
+7. **Biryukov, A., Dinu, D., & Khovratovich, D.** (2016). *Argon2: New Generation of Memory-Hard Functions for Password Hashing and Other Applications* (RFC 9106). — Memory-hard password hashing via `libsodium` `crypto_pwhash_argon2id`.
+8. **OWASP Foundation.** *Authentication Cheat Sheet*, *Session Management Cheat Sheet*, and *Cross-Site Request Forgery Prevention Cheat Sheet*. — `HttpOnly` + `SameSite=Lax` cookies, SHA-256 hashed DB session/reset tokens, constant-time comparisons, non-enumerating password reset, and per-IP/account rate limiting.

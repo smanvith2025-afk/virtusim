@@ -41,7 +41,7 @@ const char* toString(SecuritySeverity s) noexcept {
 
 SecurityManager::SecurityManager() { reset(); }
 
-void SecurityManager::reset() {
+void SecurityManager::reset(bool seedDefaults) {
     policy_ = SecurityPolicy{};
     defaultQuota_ = ResourceQuota{};
     defaultQuota_.vmId = 0;
@@ -57,9 +57,11 @@ void SecurityManager::reset() {
     nextEventId_ = 1;
     lastExperiment_.reset();
 
-    // Seed baseline isolation boundaries for VM 1 and VM 2
-    registerVmBoundary(1, "vm-1", 1, 2, 1024, 0, 0);
-    registerVmBoundary(2, "vm-2", 1, 2, 1024, 0, 0);
+    if (seedDefaults) {
+        // Seed baseline isolation boundaries for standalone SecurityManager unit usage
+        registerVmBoundary(1, "vm-1", 1, 2, 1024, 0, 0);
+        registerVmBoundary(2, "vm-2", 1, 2, 1024, 0, 0);
+    }
 }
 
 void SecurityManager::updatePolicy(const SecurityPolicy& newPolicy, Tick nowTick, SimTimeUs nowUs) {
@@ -177,6 +179,33 @@ void SecurityManager::removeVmBoundary(Id vmId) {
     metrics_.activeBoundaries = static_cast<std::uint32_t>(boundaries_.size());
 }
 
+IsolationBoundary SecurityManager::configureBoundary(Id vmId, std::uint32_t securityDomainId,
+                                                   std::uint64_t hpaStartFrame, std::uint64_t hpaEndFrame,
+                                                   bool isolated, Tick nowTick, SimTimeUs nowUs) {
+    if (securityDomainId == 0)
+        throw SimError(ErrorCode::InvalidArgument, "securityDomainId must be >= 1");
+    if (hpaStartFrame >= hpaEndFrame)
+        throw SimError(ErrorCode::InvalidArgument, "hpaStartFrame must be strictly less than hpaEndFrame");
+    auto it = std::find_if(boundaries_.begin(), boundaries_.end(),
+                           [vmId](const IsolationBoundary& b) { return b.vmId == vmId; });
+    if (it == boundaries_.end())
+        throw SimError(ErrorCode::NotFound, "security boundary for vm " + std::to_string(vmId) + " not found");
+
+    it->securityDomainId = securityDomainId;
+    it->hpaStartFrame = hpaStartFrame;
+    it->hpaEndFrame = hpaEndFrame;
+    it->isolated = isolated;
+    ++metrics_.policyUpdates;
+
+    const std::string detail = "Configured VM '" + it->vmName + "' boundary: Domain #" +
+                               std::to_string(securityDomainId) + ", HPA [" + toHexFrame(hpaStartFrame) + ".." +
+                               toHexFrame(hpaEndFrame) + "], isolated=" + (isolated ? "ON" : "OFF");
+    appendAudit(SecurityEventType::PolicyUpdated, isolated ? SecuritySeverity::Info : SecuritySeverity::Warning,
+                vmId, std::nullopt, "BOUNDARY", "CONFIGURE_ISOLATION_BOUNDARY", true, detail, nowTick, nowUs);
+    emit(EventType::IsolationBoundaryCreated, vmId, securityDomainId, detail, nowTick);
+    return *it;
+}
+
 void SecurityManager::updateVmWorkloadCount(Id vmId, std::uint32_t activeWorkloads) {
     for (IsolationBoundary& b : boundaries_) {
         if (b.vmId == vmId) {
@@ -184,6 +213,17 @@ void SecurityManager::updateVmWorkloadCount(Id vmId, std::uint32_t activeWorkloa
             return;
         }
     }
+}
+
+void SecurityManager::recordQuotaDenial(std::optional<Id> vmId, const std::string& resourceType,
+                                        const std::string& action, const std::string& reason,
+                                        Tick nowTick, SimTimeUs nowUs) {
+    ++metrics_.totalChecks;
+    ++metrics_.deniedCount;
+    ++metrics_.quotaViolationsBlocked;
+    appendAudit(SecurityEventType::QuotaExceeded, SecuritySeverity::Warning, vmId, std::nullopt,
+                resourceType, action, false, reason, nowTick, nowUs);
+    emit(EventType::QuotaExceeded, vmId, std::nullopt, reason, nowTick);
 }
 
 SecurityAccessResult SecurityManager::evaluateAccess(const SecurityAccessRequest& req, Tick nowTick, SimTimeUs nowUs) {
@@ -394,9 +434,39 @@ SecurityAccessResult SecurityManager::evaluateAccess(const SecurityAccessRequest
         return res;
     }
 
+    if (req.resourceType == "STORAGE_ACCESS" || req.resourceType == "NETWORK_ACCESS") {
+        const bool isCrossVm = req.targetVmId.has_value() && *req.targetVmId != req.sourceVmId;
+        if (isCrossVm && (policy_.enforceMemoryIsolation || policy_.enforceCrossVmTransferBlock)) {
+            res.allowed = false;
+            res.eventType = SecurityEventType::SecurityViolation;
+            res.severity = SecuritySeverity::Critical;
+            res.reason = req.resourceType + " cross-VM access DENIED: VM " + std::to_string(req.sourceVmId) +
+                         " attempted " + req.operation + " targeting VM " + std::to_string(*req.targetVmId) +
+                         " isolated device/vNIC";
+            ++metrics_.deniedCount;
+            ++metrics_.isolationViolationsBlocked;
+            res.auditRecord = appendAudit(res.eventType, res.severity, req.sourceVmId, req.targetVmId,
+                                          req.resourceType, req.operation, false, res.reason, nowTick, nowUs);
+            emit(EventType::SecurityViolation, req.sourceVmId, req.requestedValue, res.reason, nowTick);
+            emit(EventType::ResourceAccessDenied, req.sourceVmId, req.requestedValue, res.reason, nowTick);
+            return res;
+        }
+        res.allowed = true;
+        res.eventType = SecurityEventType::ResourceAccessGranted;
+        res.severity = SecuritySeverity::Info;
+        res.reason = "Permitted " + req.resourceType + " (" + req.operation + ") for VM " +
+                     std::to_string(req.sourceVmId);
+        ++metrics_.grantedCount;
+        res.auditRecord = appendAudit(res.eventType, res.severity, req.sourceVmId,
+                                      req.targetVmId.value_or(req.sourceVmId), req.resourceType, req.operation, true,
+                                      res.reason, nowTick, nowUs);
+        emit(EventType::ResourceAccessGranted, req.sourceVmId, req.requestedValue, res.reason, nowTick);
+        return res;
+    }
+
     throw SimError(ErrorCode::InvalidArgument,
                    "unknown security resourceType '" + req.resourceType +
-                       "'; expected MEMORY, CPU_QUOTA, RAM_QUOTA, VCPU_QUOTA, WORKLOAD_QUOTA, or HYPERCALL");
+                       "'; expected MEMORY, CPU_QUOTA, RAM_QUOTA, VCPU_QUOTA, WORKLOAD_QUOTA, HYPERCALL, STORAGE_ACCESS, or NETWORK_ACCESS");
 }
 
 SecurityExperimentReport SecurityManager::runExperiment(const std::string& experimentId, Tick nowTick, SimTimeUs nowUs) {

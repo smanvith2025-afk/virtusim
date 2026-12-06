@@ -11,6 +11,7 @@ export type LinkStatus = 'connecting' | 'online' | 'reconnecting' | 'offline';
 
 export interface LinkHandlers {
   onStatus(status: LinkStatus, detail?: string): void;
+  onResetSeqGuard?: () => void;
   onSnapshot(state: Snapshot): void;
   onEvents(events: SimEvent[]): void;
   onProtocolError(code: string, message: string): void;
@@ -49,11 +50,17 @@ export class EngineLink {
 
   private connect(): void {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const wsBase = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_WS_BASE_URL?.trim();
+    const url = wsBase ? `${wsBase.replace(/\/$/, '')}/ws` : `${proto}://${location.host}/ws`;
     this.h.onStatus(this.attempt === 0 ? 'connecting' : 'reconnecting');
-    const ws = new WebSocket(`${proto}://${location.host}/ws`);
+    const ws = new WebSocket(url);
     this.ws = ws;
     ws.onopen = () => {
       this.attempt = 0;
+      this.epoch = -1;
+      this.lastSeq = 0;
+      this.backfilling = false;
+      this.h.onResetSeqGuard?.();
       this.h.onStatus('online');
     };
     ws.onmessage = (m) => this.handle(m.data as string);

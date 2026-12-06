@@ -66,10 +66,27 @@ export function VmTable({ snap, compact = false }: { snap: Snapshot; compact?: b
                       ) : (
                         <button
                           className="btn-xs primary"
-                          onClick={() => engineStore.exec(() => api.vmLifecycle(vm.id, vm.state === 'paused' ? 'resume' : 'start'))}
+                          disabled={vm.state === 'migrating'}
+                          onClick={() =>
+                            engineStore.exec(() =>
+                              api.vmLifecycle(
+                                vm.id,
+                                vm.state === 'paused' || vm.state === 'suspended' ? 'resume' : 'start',
+                              ),
+                            )
+                          }
                           title="Start or resume VM"
                         >
-                          {vm.state === 'paused' ? 'Resume' : 'Start'}
+                          {vm.state === 'paused' || vm.state === 'suspended' ? 'Resume' : 'Start'}
+                        </button>
+                      )}
+                      {(vm.state === 'running' || vm.state === 'paused') && (
+                        <button
+                          className="btn-xs"
+                          onClick={() => engineStore.exec(() => api.vmLifecycle(vm.id, 'suspend'))}
+                          title="Suspend VM memory state"
+                        >
+                          Suspend
                         </button>
                       )}
                       {vm.state !== 'stopped' && (
@@ -126,12 +143,14 @@ export function WorkloadTable({ snap }: { snap: Snapshot }) {
               <th className="num">Wait</th>
               <th className="num">Resp</th>
               <th className="num">Turnaround</th>
+              <th className="num">Remove</th>
             </tr>
           </thead>
           <tbody>
             {snap.workloads.map((w) => {
               const done = w.burstTicks - w.remainingTicks;
               const vcpu = w.vcpuId != null ? t.vcpuById.get(w.vcpuId) : undefined;
+              const canDel = w.state !== 'running' && w.vcpuId == null;
               return (
                 <tr key={w.id}>
                   <td className="mono faint">{w.id}</td>
@@ -162,6 +181,17 @@ export function WorkloadTable({ snap }: { snap: Snapshot }) {
                   <td className="num mono">{w.waitingTicks != null ? `${w.waitingTicks}t` : '—'}</td>
                   <td className="num mono">{w.responseTicks != null ? `${w.responseTicks}t` : '—'}</td>
                   <td className="num mono">{w.turnaroundTicks != null ? `${w.turnaroundTicks}t` : '—'}</td>
+                  <td className="num">
+                    <button
+                      type="button"
+                      className="btn-xs danger"
+                      disabled={!canDel}
+                      onClick={() => engineStore.exec(() => api.deleteWorkload(w.id))}
+                      title={canDel ? 'Delete process from queue' : 'Cannot delete while running'}
+                    >
+                      Del
+                    </button>
+                  </td>
                 </tr>
               );
             })}

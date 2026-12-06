@@ -104,3 +104,20 @@ TEST(MemoryVirtualization, AllSevenExperimentsExecuteDeterministically) {
     ASSERT_EQ(cmpRep.capacityComparison.size(), 4u);
     EXPECT_LT(cmpRep.capacityComparison.front().hitRatio, cmpRep.capacityComparison.back().hitRatio);
 }
+
+TEST(MemoryVirtualization, MapPageInvalidatesStaleTlbEntry) {
+    MemoryManager mem;
+    // VPN 2 defaults to Read+Write on both guest and EPT; populate TLB with a read hit.
+    const auto first = mem.translate(1, 0x00002010ULL, MemoryAccessType::Read, 1);
+    ASSERT_FALSE(first.pageFault);
+    const auto cached = mem.translate(1, 0x00002020ULL, MemoryAccessType::Write, 2);
+    ASSERT_TRUE(cached.tlbHit);
+    ASSERT_FALSE(cached.permissionFault);
+
+    // Remap VPN 2 as read-only -> must invalidate stale TLB entry immediately.
+    mem.mapPage(1, 2, 0x12, 0x104, true, true, {true, false, false}, {true, true, true}, 3);
+    const auto afterRemap = mem.translate(1, 0x00002030ULL, MemoryAccessType::Write, 4);
+    EXPECT_FALSE(afterRemap.tlbHit);
+    EXPECT_TRUE(afterRemap.permissionFault);
+    EXPECT_TRUE(afterRemap.pageFault);
+}

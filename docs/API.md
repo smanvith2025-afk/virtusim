@@ -24,10 +24,10 @@ Unknown fields in request JSON bodies are rejected with `400 INVALID_ARGUMENT`.
 ## 2. REST Endpoints
 
 ### `GET /api/v1/health`
-Returns server status, simulation disclaimer, SQLite schema version (`2`), and the module capability registry.
+Returns server status, simulation disclaimer, SQLite schema version (`4`), and the module capability registry.
 
 ### `GET /api/v1/state`
-Returns the complete `Snapshot` object including `clock`, `run`, `config` (with `schedulerConfig`), `hosts`, `vms`, `workloads`, `contextSwitches`, `timeline`, and `metrics`.
+Returns the complete `Snapshot` object including `clock`, `run`, `config` (with `schedulerConfig`), `hosts`, `vms`, `workloads`, `contextSwitches`, `timeline`, `metrics`, `cpuVirt`, `memory`, `paging`, `migration`, `storage`, `network`, and `security`.
 
 ### `GET /api/v1/events?since=<seq>&limit=<n>`
 Returns events in the current epoch with `seq > since` (up to `limit`, max `5000`), plus `gap: true` if `since + 1 < oldestRetainedSeq`.
@@ -373,6 +373,33 @@ Response (`200 OK`): `{ "report": <SecurityExperimentReport>, "security": <Secur
 
 ### `GET /api/v1/security/audit`
 Returns the persistent hypervisor security audit trail and violation metrics.
+
+---
+
+## 5B. Additional Phase 3–6 Domain Endpoints
+
+### CPU, VM Lifecycle Extensions & Workloads
+* `POST /api/v1/cpu/hypervisor` — Configure `hypervisorType` (`type1` | `type2`), CPU `mode` (`trap_and_emulate` | `binary_translation` | `hardware_assisted`), and optional simulated trap `instruction`.
+* `POST /api/v1/cores/:id/toggle` — Toggle a physical core online/disabled.
+* `POST /api/v1/vms/:id/snapshot` / `/restore` / `/clone` / `/resize` — Capture/restore VM snapshots, CoW-clone VMs (links CoW pages in `PagingManager`), and dynamically resize VM RAM (validated against `SecurityManager` `RAM_QUOTA`).
+* `POST /api/v1/workloads/:id/block` — Block/unblock workload I/O state (`ioWaitTicksRemaining`); blocked workloads cleanly yield their physical core.
+
+### Paging & Frame Management (`/api/v1/paging/*`)
+* `GET /api/v1/paging/state`
+* `POST /api/v1/paging/config` — Configure replacement `algorithm` (`FIFO` | `LRU` | `OPT` | `CLOCK`), `frameCount`, `pageSizeKiB`, `workingSetWindow`, or `reset`.
+* `POST /api/v1/paging/access` & `POST /api/v1/paging/trace` — Simulate single page access or VPN reference sequence.
+* `POST /api/v1/paging/compare` — Compare `FIFO`, `LRU`, `OPT`, and `CLOCK` on identical reference traces.
+* `POST /api/v1/paging/balloon` & `/quota` & `/ksm` — Adjust guest memory ballooning, configure per-VM frame caps, and run KSM duplicate-page deduplication scans.
+
+### Migration Extensions (`/api/v1/migration/*`)
+* `GET /api/v1/migration/recommend?vmId=<id>` — Rank eligible destination hosts by free RAM, free physical cores, and CPU headroom.
+* `POST /api/v1/migration/start` — Accepts `mode`: `"COLD" | "WARM" | "LIVE_PRECOPY" | "POST_COPY"`. Destination activation automatically updates `SecurityManager` boundary `hostId`, shoots down migrated VM TLB entries, and re-anchors `StorageManager`/`NetworkManager` VM host bindings.
+
+### Storage & I/O (`/api/v1/storage/*`)
+* `GET /api/v1/storage/state`, `POST /api/v1/storage/pool`, `POST /api/v1/storage/disks`, `POST /api/v1/storage/disks/:id/backend`, `POST /api/v1/storage/io`, `POST /api/v1/storage/snapshots`.
+
+### Virtual Networking (`/api/v1/network/*`)
+* `GET /api/v1/network/state`, `POST /api/v1/network/switches`, `POST /api/v1/network/switches/:id/config`, `DELETE /api/v1/network/switches/:id`, `POST /api/v1/network/vnics`, `POST /api/v1/network/vnics/:id`, `POST /api/v1/network/packets`.
 
 ---
 

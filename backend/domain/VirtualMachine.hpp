@@ -1,5 +1,5 @@
 #pragma once
-// Simulated virtual layer: VirtualMachine -> VirtualCpu.
+// Simulated virtual layer: VirtualMachine -> VirtualCpu -> Snapshots.
 #include <optional>
 #include <string>
 #include <vector>
@@ -8,8 +8,8 @@
 
 namespace virtusim {
 
-/// VM lifecycle states.
-enum class VmState { Created, Running, Paused, Stopped, Migrating, Error };
+/// VM lifecycle states (6 primary lifecycle states + Migrating / Error).
+enum class VmState { Created, Starting, Running, Paused, Suspended, Stopped, Migrating, Error };
 
 /// Idle    : no workload bound.
 /// Ready   : workload bound, waiting for a physical core.
@@ -51,6 +51,20 @@ struct VirtualMachine {
     std::uint32_t weight = 100;
     bool deleted = false;
     std::vector<Id> vcpuIds;  // Ordered by vCPU index.
+};
+
+struct VmSnapshotRecord {
+    Id id = 0;
+    Id vmId = 0;
+    std::string label;
+    Tick tick = 0;
+    SimTimeUs timeUs = 0;
+    Id hostId = 0;
+    std::uint32_t vcpuCount = 0;
+    std::uint32_t ramMiB = 0;
+    VmState capturedState = VmState::Created;
+    int priority = 0;
+    std::uint32_t weight = 100;
 };
 
 }  // namespace virtusim

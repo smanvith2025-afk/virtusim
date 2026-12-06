@@ -12,8 +12,9 @@ enum class WorkloadType { Cpu };
 /// Pending   : arrival tick not reached yet.
 /// Ready     : arrived, waiting for a vCPU and/or a physical core.
 /// Running   : its vCPU is executing on a physical core.
+/// Blocked   : waiting on simulated I/O or synchronization event.
 /// Completed : remaining burst reached zero.
-enum class WorkloadState { Pending, Ready, Running, Completed };
+enum class WorkloadState { Pending, Ready, Running, Blocked, Completed };
 
 const char* toString(WorkloadType t) noexcept;
 const char* toString(WorkloadState s) noexcept;
@@ -35,6 +36,9 @@ struct Workload {
     std::optional<Id> vcpuId;
     std::optional<Tick> firstRunTick;    // For response time.
     std::optional<Tick> completionTick;  // Exclusive end tick (turnaround = completion - arrival).
+    std::uint64_t ioWaitTicksRemaining = 0;  // Non-zero while Blocked.
+    std::uint64_t blockedWaitTotalTicks = 0;
+    int agingBoost = 0;                      // Dynamic aging priority credit.
 
     std::uint64_t executedTicks() const noexcept {
         return burstTicks >= remainingTicks ? burstTicks - remainingTicks : 0;

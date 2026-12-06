@@ -13,6 +13,7 @@ const char* toString(SchedulerAlgorithm alg) noexcept {
         case SchedulerAlgorithm::RoundRobin: return "RoundRobin";
         case SchedulerAlgorithm::Priority: return "Priority";
         case SchedulerAlgorithm::SJF: return "SJF";
+        case SchedulerAlgorithm::SRTF: return "SRTF";
         case SchedulerAlgorithm::WeightedFair: return "WeightedFair";
     }
     return "FCFS";
@@ -24,10 +25,11 @@ SchedulerAlgorithm parseSchedulerAlgorithm(std::string_view name) {
         return SchedulerAlgorithm::RoundRobin;
     if (name == "Priority" || name == "priority" || name == "PRIO") return SchedulerAlgorithm::Priority;
     if (name == "SJF" || name == "sjf") return SchedulerAlgorithm::SJF;
+    if (name == "SRTF" || name == "srtf") return SchedulerAlgorithm::SRTF;
     if (name == "WeightedFair" || name == "weighted_fair" || name == "WFQ" || name == "wfq")
         return SchedulerAlgorithm::WeightedFair;
     throw SimError(ErrorCode::InvalidArgument, "unknown scheduler algorithm '" + std::string(name) +
-                                                   "' (expected FCFS, RoundRobin, Priority, SJF, or WeightedFair)");
+                                                   "' (expected FCFS, RoundRobin, Priority, SJF, SRTF, or WeightedFair)");
 }
 
 namespace {
@@ -42,6 +44,12 @@ bool candidateTieBreak(const SchedulableCandidate& a, const SchedulableCandidate
     const Id va = a.vcpu ? a.vcpu->id : 0;
     const Id vb = b.vcpu ? b.vcpu->id : 0;
     return va < vb;
+}
+
+int workloadAgedPriority(const Workload* w, const SchedulerConfig& cfg) noexcept {
+    if (!cfg.agingEnabled || w->agingBoost == 0) return w->priority;
+    return cfg.higherNumberHigherPriority ? std::min(99, w->priority + w->agingBoost)
+                                          : std::max(0, w->priority - w->agingBoost);
 }
 }  // namespace
 
@@ -103,7 +111,9 @@ bool PriorityScheduler::higherPriorityThan(int a, int b) const noexcept {
 
 void PriorityScheduler::orderReadyQueue(std::vector<const Workload*>& ready, Tick /*now*/) const {
     std::stable_sort(ready.begin(), ready.end(), [this](const Workload* a, const Workload* b) {
-        if (a->priority != b->priority) return higherPriorityThan(a->priority, b->priority);
+        const int pa = workloadAgedPriority(a, cfg_);
+        const int pb = workloadAgedPriority(b, cfg_);
+        if (pa != pb) return higherPriorityThan(pa, pb);
         return fcfsLess(a, b);
     });
 }
@@ -111,8 +121,8 @@ void PriorityScheduler::orderReadyQueue(std::vector<const Workload*>& ready, Tic
 void PriorityScheduler::orderCandidates(std::vector<SchedulableCandidate>& candidates, Tick /*now*/) const {
     std::stable_sort(candidates.begin(), candidates.end(),
                      [this](const SchedulableCandidate& a, const SchedulableCandidate& b) {
-                         const int pa = a.effectivePriority();
-                         const int pb = b.effectivePriority();
+                         const int pa = a.effectivePriority(cfg_);
+                         const int pb = b.effectivePriority(cfg_);
                          if (pa != pb) return higherPriorityThan(pa, pb);
                          return candidateTieBreak(a, b);
                      });
@@ -122,7 +132,7 @@ PreemptReason PriorityScheduler::checkPreemption(const SchedulableCandidate& run
                                                  const SchedulableCandidate* bestWaiting,
                                                  Tick /*now*/) const noexcept {
     if (!cfg_.preemptive || !bestWaiting) return PreemptReason::None;
-    if (higherPriorityThan(bestWaiting->effectivePriority(), running.effectivePriority()))
+    if (higherPriorityThan(bestWaiting->effectivePriority(cfg_), running.effectivePriority(cfg_)))
         return PreemptReason::PriorityPreemption;
     return PreemptReason::None;
 }
@@ -151,7 +161,36 @@ void SjfScheduler::orderCandidates(std::vector<SchedulableCandidate>& candidates
 }
 
 // ---------------------------------------------------------------------------
-// 6.5 Weighted Fair Scheduling (WFQ)
+// 6.5 Shortest Remaining Time First (SRTF)
+// ---------------------------------------------------------------------------
+
+void SrtfScheduler::orderReadyQueue(std::vector<const Workload*>& ready, Tick /*now*/) const {
+    std::stable_sort(ready.begin(), ready.end(), [](const Workload* a, const Workload* b) {
+        if (a->remainingTicks != b->remainingTicks) return a->remainingTicks < b->remainingTicks;
+        return fcfsLess(a, b);
+    });
+}
+
+void SrtfScheduler::orderCandidates(std::vector<SchedulableCandidate>& candidates, Tick /*now*/) const {
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const SchedulableCandidate& a, const SchedulableCandidate& b) {
+                         if (a.workload->remainingTicks != b.workload->remainingTicks)
+                             return a.workload->remainingTicks < b.workload->remainingTicks;
+                         return candidateTieBreak(a, b);
+                     });
+}
+
+PreemptReason SrtfScheduler::checkPreemption(const SchedulableCandidate& running,
+                                             const SchedulableCandidate* bestWaiting,
+                                             Tick /*now*/) const noexcept {
+    if (!running.workload || !bestWaiting || !bestWaiting->workload) return PreemptReason::None;
+    if (bestWaiting->workload->remainingTicks < running.workload->remainingTicks)
+        return PreemptReason::ShortestRemainingPreemption;
+    return PreemptReason::None;
+}
+
+// ---------------------------------------------------------------------------
+// 6.6 Weighted Fair Scheduling (WFQ)
 // ---------------------------------------------------------------------------
 
 WeightedFairScheduler::WeightedFairScheduler(SchedulerConfig cfg) : Scheduler(cfg) {
@@ -198,11 +237,14 @@ PreemptReason WeightedFairScheduler::checkPreemption(const SchedulableCandidate&
 std::unique_ptr<Scheduler> makeScheduler(SchedulerConfig cfg) {
     if (cfg.contextSwitchOverheadTicks > 20)
         throw SimError(ErrorCode::InvalidArgument, "contextSwitchOverheadTicks must be in [0, 20]");
+    if (cfg.agingIntervalTicks == 0 || cfg.agingIntervalTicks > 500)
+        throw SimError(ErrorCode::InvalidArgument, "agingIntervalTicks must be in [1, 500]");
     switch (cfg.algorithm) {
         case SchedulerAlgorithm::FCFS: return std::make_unique<FcfsScheduler>(cfg);
         case SchedulerAlgorithm::RoundRobin: return std::make_unique<RoundRobinScheduler>(cfg);
         case SchedulerAlgorithm::Priority: return std::make_unique<PriorityScheduler>(cfg);
         case SchedulerAlgorithm::SJF: return std::make_unique<SjfScheduler>(cfg);
+        case SchedulerAlgorithm::SRTF: return std::make_unique<SrtfScheduler>(cfg);
         case SchedulerAlgorithm::WeightedFair: return std::make_unique<WeightedFairScheduler>(cfg);
     }
     return std::make_unique<FcfsScheduler>(cfg);

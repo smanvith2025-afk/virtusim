@@ -116,7 +116,7 @@ public:
     SecurityManager();
 
     void setEventSink(EventSink sink) { eventSink_ = std::move(sink); }
-    void reset();
+    void reset(bool seedDefaults = true);
 
     const SecurityPolicy& policy() const noexcept { return policy_; }
     void updatePolicy(const SecurityPolicy& newPolicy, Tick nowTick, SimTimeUs nowUs);
@@ -139,8 +139,17 @@ public:
     /// Remove a VM's boundary upon deletion.
     void removeVmBoundary(Id vmId);
 
+    /// Customize an existing VM's security domain, HPA range, or isolation flag.
+    IsolationBoundary configureBoundary(Id vmId, std::uint32_t securityDomainId,
+                                        std::uint64_t hpaStartFrame, std::uint64_t hpaEndFrame,
+                                        bool isolated, Tick nowTick, SimTimeUs nowUs);
+
     /// Update active workload count on a VM boundary.
     void updateVmWorkloadCount(Id vmId, std::uint32_t activeWorkloads);
+
+    /// Explicitly record a quota or isolation denial from another subsystem (e.g. VM provisioning).
+    void recordQuotaDenial(std::optional<Id> vmId, const std::string& resourceType, const std::string& action,
+                           const std::string& reason, Tick nowTick, SimTimeUs nowUs);
 
     /// Evaluate and audit a simulated resource/isolation access request.
     SecurityAccessResult evaluateAccess(const SecurityAccessRequest& req, Tick nowTick, SimTimeUs nowUs);

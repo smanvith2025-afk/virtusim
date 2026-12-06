@@ -28,10 +28,26 @@ enum class MigrationState {
 
 const char* toString(MigrationState s) noexcept;
 
+enum class MigrationMode { Cold, Warm, LivePreCopy, PostCopy };
+const char* toString(MigrationMode m) noexcept;
+MigrationMode parseMigrationMode(const std::string& s);
+
+struct MigrationCandidateScore {
+    Id hostId = 0;
+    std::string hostName;
+    bool eligible = false;
+    std::uint64_t freeRamMiB = 0;
+    std::uint32_t freeCores = 0;
+    double cpuUtilPct = 0.0;
+    double score = 0.0;
+    std::string reason;
+};
+
 struct MigrationConfig {
     Id vmId = 1;
     Id sourceHostId = 1;
     Id destHostId = 2;
+    MigrationMode mode = MigrationMode::LivePreCopy;
     std::uint64_t vmMemoryMiB = 512;            // Defaults to target VM's ramMiB if 0
     double bandwidthMiBPerSec = 512.0;          // Network transfer rate (MiB/s)
     double dirtyPageRateMiBPerSec = 96.0;       // Guest memory dirtying rate during pre-copy (MiB/s)
@@ -104,11 +120,17 @@ class MigrationManager {
 public:
     using EventSink = std::function<void(SimEvent)>;
     using ReleaseVmCoresFn = std::function<void(Id vmId)>;
+    using DestinationActivatedFn = std::function<void(Id vmId, Id sourceHostId, Id destHostId, Tick nowTick)>;
 
     MigrationManager() = default;
 
     void setEventSink(EventSink sink) { eventSink_ = std::move(sink); }
     void setReleaseVmCoresCallback(ReleaseVmCoresFn fn) { releaseVmCores_ = std::move(fn); }
+    void setOnDestinationActivatedCallback(DestinationActivatedFn fn) { onDestinationActivated_ = std::move(fn); }
+
+    /// Score candidate destination hosts for migrating VM `vmId`.
+    std::vector<MigrationCandidateScore> recommendDestination(Id vmId, const HostManager& hosts,
+                                                              const Hypervisor& hypervisor) const;
 
     void reset();
 
@@ -141,6 +163,7 @@ private:
     VmState savedVmState_ = VmState::Running;
     EventSink eventSink_;
     ReleaseVmCoresFn releaseVmCores_;
+    DestinationActivatedFn onDestinationActivated_;
 };
 
 }  // namespace virtusim

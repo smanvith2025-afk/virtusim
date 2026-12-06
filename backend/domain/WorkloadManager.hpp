@@ -21,6 +21,10 @@ public:
                      bool burstFromRng, std::optional<Id> targetVcpuId = std::nullopt,
                      std::uint32_t weight = 100);
 
+    Workload& update(Id workloadId, const std::string& name, std::uint64_t burstTicks, Tick arrivalTick,
+                     int priority, std::uint32_t weight, Id vmId, std::optional<Id> targetVcpuId);
+    void remove(Id workloadId);
+
     Workload& get(Id workloadId);
     const Workload& get(Id workloadId) const;
 
@@ -28,11 +32,15 @@ public:
     const std::vector<Workload>& all() const noexcept { return workloads_; }
     const WorkloadLimits& limits() const noexcept { return limits_; }
 
-    void clear() noexcept { workloads_.clear(); }
+    void clear() noexcept {
+        workloads_.clear();
+        nextId_ = 1;
+    }
 
 private:
     WorkloadLimits limits_;
-    std::vector<Workload> workloads_;  // Index = id - 1.
+    std::vector<Workload> workloads_;
+    Id nextId_ = 1;
 };
 
 }  // namespace virtusim

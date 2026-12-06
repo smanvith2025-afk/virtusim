@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame } from '@react-three/fiber';
-import { Html, Line } from '@react-three/drei';
+import { Line } from '@react-three/drei';
 import { motion } from 'framer-motion';
 import * as THREE from 'three';
 import { RotateCcw, SkipForward, Sparkles } from 'lucide-react';
-import { ADAPTIVE_DPR, BoxEdge, dampVector3 } from '../three/threeUtils';
+import { ADAPTIVE_DPR, BoxEdge, dampVector3, Html } from '../three/threeUtils';
 import { VirtusimCubeLogo } from './LaunchSequence';
 import {
   getLabTransitionById,
@@ -750,19 +750,25 @@ function SpecializedLabTransitionScene({
 
   const labels =
     labId === 'experiments'
-      ? ['FCFS', 'RR', 'PRIO', 'SJF', 'WFQ']
+      ? ['FCFS', 'RR', 'PRIO', 'SJF', 'SRTF']
       : labId === 'analytics'
       ? ['UTIL', 'WAIT', 'RESP', 'TURN', 'JAIN']
+      : labId === 'paging'
+      ? ['FIFO', 'LRU', 'OPT', 'CLOCK', 'KSM']
+      : labId === 'storage'
+      ? ['IDE', 'VIRTIO', 'NVME', 'DMA', 'COW']
+      : labId === 'network'
+      ? ['vSW', 'vNIC', 'VLAN', 'NAT', 'FLOW']
       : ['VM-01', 'VM-02', 'VM-03', 'VM-04', 'POOL'];
 
   return (
     <group ref={groupRef}>
-      <gridHelper args={[14, 28, '#1e3a5f', '#0a1426']} position={[0, -0.65, 0]} />
+      <gridHelper args={[14, 28, '#2d374c', '#181d2b']} position={[0, -0.65, 0]} />
       <mesh position={[0, -0.45, 0]}>
         <boxGeometry args={[4.2, 0.14, 2.1]} />
-        <meshStandardMaterial color="#0b1528" metalness={0.65} roughness={0.32} />
+        <meshStandardMaterial color="#181c29" metalness={0.62} roughness={0.34} />
       </mesh>
-      <BoxEdge args={[4.22, 0.145, 2.12]} color="#38bdf8" position={[0, -0.45, 0]} />
+      <BoxEdge args={[4.22, 0.145, 2.12]} color="#7aa3bf" position={[0, -0.45, 0]} />
 
       {[-1.5, -0.75, 0, 0.75, 1.5].map((x, idx) => (
         <group key={idx} position={[x, 0, 0]}>
@@ -774,12 +780,12 @@ function SpecializedLabTransitionScene({
           >
             <boxGeometry args={[0.48, 1, 0.48]} />
             <meshStandardMaterial
-              color={idx % 2 === 0 ? '#38bdf8' : '#a855f7'}
-              emissive={idx % 2 === 0 ? '#0284c7' : '#7e22ce'}
-              emissiveIntensity={0.65}
+              color={idx % 2 === 0 ? '#6d9aba' : '#8e7ec2'}
+              emissive={idx % 2 === 0 ? '#4c7d9e' : '#6d5e9e'}
+              emissiveIntensity={0.6}
             />
           </mesh>
-          <Html position={[0, 0.75, 0]} center style={{ pointerEvents: 'none' }}>
+          <Html position={[0, 0.65, 0]} center style={{ pointerEvents: 'none' }}>
             <span className="lt-scene-tag cyan mono">{labels[idx]}</span>
           </Html>
         </group>
@@ -913,7 +919,13 @@ export function LabTransitionModal({
           {config.id === 'scheduler' && <SchedulerLabTransitionScene progressRef={progressRef} />}
           {config.id === 'migration' && <MigrationLabTransitionScene progressRef={progressRef} />}
           {config.id === 'security' && <SecurityLabTransitionScene progressRef={progressRef} />}
-          {(config.id === 'vms' || config.id === 'analytics' || config.id === 'experiments') && (
+          {(config.id === 'vms' ||
+            config.id === 'paging' ||
+            config.id === 'storage' ||
+            config.id === 'network' ||
+            config.id === 'analytics' ||
+            config.id === 'experiments' ||
+            config.id === 'overview') && (
             <SpecializedLabTransitionScene labId={config.id} progressRef={progressRef} />
           )}
         </Canvas>

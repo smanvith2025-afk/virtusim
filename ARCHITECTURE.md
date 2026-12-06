@@ -25,12 +25,12 @@ flowchart LR
         Clk["SimulationClock (1 ms logical tick)"]
         Rng["DeterministicRng (xoshiro256**)"]
         Bus["EventBus (epoch, seq, ring buffer)"]
-        Sch["Schedulers: FCFS, RoundRobin, Priority, SJF, WeightedFair"]
-        Dom["Domain: HostManager, Hypervisor, WorkloadManager"]
+        Sch["Schedulers: FCFS, RoundRobin, Priority, SJF, SRTF, WeightedFair"]
+        Dom["Domain: HostManager, Hypervisor, WorkloadManager, Paging, Memory, Migration, Storage, Network, Security"]
     end
 
     subgraph Storage["Persistence (virtusim_persistence)"]
-        DB["Database (SQLite 3.46 + Migrations 0001 & 0002)"]
+        DB["Database (SQLite 3.46 + Migrations 0001..0004)"]
     end
 
     UI --> Store
@@ -117,16 +117,18 @@ Computed authoritatively in `SimulationEngine::computeMetrics()`:
 | `HostManager` / `PhysicalCore` / `PhysicalCPU` | `backend/domain/HostManager.hpp`, `Host.hpp` | **Implemented** | Step 2 |
 | `Hypervisor` / `VirtualMachine` / `VirtualCPU` | `backend/domain/Hypervisor.hpp`, `VirtualMachine.hpp` | **Implemented** | Step 2 |
 | `WorkloadManager` | `backend/domain/WorkloadManager.hpp` | **Implemented** | Step 2 |
-| `Scheduler` (`FCFS`, `RoundRobin`, `Priority`, `SJF`, `WeightedFair`) | `backend/simulation/Scheduler.hpp` | **Implemented** | Step 2 |
+| `Scheduler` (`FCFS`, `RoundRobin`, `Priority`, `SJF`, `SRTF`, `WeightedFair`) | `backend/simulation/Scheduler.hpp` | **Implemented** | Phase 3 |
 | `ContextSwitchManager` | `backend/simulation/SimulationEngine.hpp` | **Implemented** | Step 2 |
 | `MetricsCollector` | `backend/simulation/SimulationEngine.hpp` | **Implemented** | Step 2 |
-| `MemoryManager` / `PageTable` / `TLB` | `backend/simulation/` | Planned (EPT/NPT conceptual model) | P6 |
-| `MigrationManager` | `backend/simulation/` | Planned (pre-copy educational model) | P7 |
-| `SecurityManager` | `backend/simulation/` | Planned (isolation & quotas) | P7 |
+| `MemoryManager` / `PageTable` / `TLB` | `backend/simulation/MemoryManager.hpp` | **Implemented** | P6 + Phase 4 |
+| `PagingManager` | `backend/simulation/PagingManager.hpp` | **Implemented** | Phase 4 |
+| `MigrationManager` | `backend/simulation/MigrationManager.hpp` | **Implemented** | P7 + Phase 5 |
+| `StorageManager` | `backend/simulation/StorageManager.hpp` | **Implemented** | Phase 5 |
+| `NetworkManager` | `backend/simulation/NetworkManager.hpp` | **Implemented** | Phase 5 |
+| `SecurityManager` | `backend/simulation/SecurityManager.hpp` | **Implemented** | P8 + Phase 6 |
 
 ---
 
 ## 6. Known Simulation Limitations
 1. **Pure Software Simulation**: VIRTUSIM models discrete-event logical ticks (`1000 µs` default) and never executes real instructions or hypervisor calls.
-2. **Simplified Educational Schedulers**: The five schedulers (`FCFS`, `RoundRobin`, `Priority`, `SJF`, `WeightedFair`) are clean, deterministic textbook/educational models and do not model hardware SMT hyperthreading, NUMA memory controllers, or Linux/ESXi kernel heuristics.
-3. **Planned Modules**: Memory Virtualization (`MemoryManager`, `PageTable`, `TLB`), Live Migration (`MigrationManager`), and Security Isolation (`SecurityManager`) remain marked `planned` (`P6`/`P7`).
+2. **Educational Models**: The schedulers, page replacement policies (`FIFO`, `LRU`, `OPT`, `CLOCK`), 2D page walks, live migration phases, Virtio/NVMe paths, and vSwitch pipelines are deterministic educational models and do not replicate full OS/hypervisor hardware NUMA/SMT intricacies.

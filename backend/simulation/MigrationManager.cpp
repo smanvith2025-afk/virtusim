@@ -59,6 +59,61 @@ const char* toString(MigrationState s) noexcept {
     return "IDLE";
 }
 
+const char* toString(MigrationMode m) noexcept {
+    switch (m) {
+        case MigrationMode::Cold: return "COLD";
+        case MigrationMode::Warm: return "WARM";
+        case MigrationMode::LivePreCopy: return "LIVE_PRECOPY";
+        case MigrationMode::PostCopy: return "POST_COPY";
+    }
+    return "LIVE_PRECOPY";
+}
+
+MigrationMode parseMigrationMode(const std::string& s) {
+    if (s == "COLD" || s == "cold") return MigrationMode::Cold;
+    if (s == "WARM" || s == "warm") return MigrationMode::Warm;
+    if (s == "LIVE_PRECOPY" || s == "PRECOPY" || s == "precopy" || s == "live") return MigrationMode::LivePreCopy;
+    if (s == "POST_COPY" || s == "POSTCOPY" || s == "postcopy") return MigrationMode::PostCopy;
+    throw SimError(ErrorCode::InvalidArgument,
+                   "invalid migration mode '" + s + "' (expected COLD, WARM, LIVE_PRECOPY, POST_COPY)");
+}
+
+std::vector<MigrationCandidateScore> MigrationManager::recommendDestination(Id vmId, const HostManager& hosts,
+                                                                            const Hypervisor& hypervisor) const {
+    const VirtualMachine& vm = hypervisor.vm(vmId);
+    std::vector<MigrationCandidateScore> out;
+    for (const Host& h : hosts.hosts()) {
+        if (h.id == vm.hostId) continue;
+        MigrationCandidateScore c;
+        c.hostId = h.id;
+        c.hostName = h.name;
+        c.freeRamMiB = h.ramMiB > h.allocatedRamMiB ? (h.ramMiB - h.allocatedRamMiB) : 0;
+        std::uint32_t busyCores = 0;
+        for (const PhysicalCore& core : h.cores) {
+            if (core.state != CoreState::Disabled && core.state != CoreState::Idle) ++busyCores;
+            if (core.state == CoreState::Idle) ++c.freeCores;
+        }
+        c.cpuUtilPct = h.cores.empty() ? 0.0
+                                       : (static_cast<double>(busyCores) / static_cast<double>(h.cores.size())) * 100.0;
+        c.eligible = (c.freeRamMiB >= vm.ramMiB) && (c.freeCores > 0 || !h.cores.empty());
+        if (!c.eligible) {
+            c.score = 0.0;
+            c.reason = c.freeRamMiB < vm.ramMiB ? "Insufficient free RAM for VM" : "No available physical cores";
+        } else {
+            const double ramRatio = h.ramMiB > 0 ? static_cast<double>(c.freeRamMiB) / static_cast<double>(h.ramMiB) : 0.0;
+            const double coreHeadroom = std::min(1.0, static_cast<double>(c.freeCores) / std::max<std::size_t>(1, vm.vcpuIds.size()));
+            c.score = std::round((ramRatio * 55.0 + coreHeadroom * 35.0 + (100.0 - c.cpuUtilPct) * 0.1) * 10.0) / 10.0;
+            c.reason = std::to_string(c.freeRamMiB) + " MiB free · " + std::to_string(c.freeCores) + " idle cores";
+        }
+        out.push_back(std::move(c));
+    }
+    std::sort(out.begin(), out.end(), [](const MigrationCandidateScore& a, const MigrationCandidateScore& b) {
+        if (a.eligible != b.eligible) return a.eligible > b.eligible;
+        return a.score > b.score;
+    });
+    return out;
+}
+
 void MigrationManager::reset() {
     session_ = MigrationSession{};
     history_.clear();
@@ -166,15 +221,107 @@ void MigrationManager::stepSinglePhase(HostManager& hosts, Hypervisor& hyperviso
     }
 
     if (session_.state == MigrationState::CopyingMemory) {
-        // Initial round 0: transfer full VM memory while VM continues running & dirtying pages
+        if (cfg.mode == MigrationMode::Cold) {
+            if (releaseVmCores_) releaseVmCores_(vm.id);
+            const double inputMiB = static_cast<double>(cfg.vmMemoryMiB);
+            const double durationMs = (inputMiB / cfg.bandwidthMiBPerSec) * 1000.0;
+
+            MigrationIterationRecord rec;
+            rec.iteration = 0;
+            rec.phase = "COLD_FULL_COPY";
+            rec.inputDirtyMiB = inputMiB;
+            rec.transferredMiB = inputMiB;
+            rec.pagesTransferred = mibToPages(inputMiB, cfg.pageSizeBytes);
+            rec.dirtyMiBGenerated = 0.0;
+            rec.dirtyPagesGenerated = 0;
+            rec.remainingDirtyMiB = 0.0;
+            rec.durationMs = durationMs;
+            rec.vmPaused = true;
+            session_.iterations.push_back(rec);
+
+            session_.metrics.totalTransferredMiB += rec.transferredMiB;
+            session_.metrics.totalPagesTransferred += rec.pagesTransferred;
+            session_.metrics.remainingDirtyMiB = 0.0;
+            session_.metrics.downtimeMs += durationMs;
+            session_.metrics.totalDurationMs += durationMs;
+
+            if (cfg.failureInjection == "timeout" || session_.metrics.totalDurationMs > cfg.timeoutMs) {
+                failSession("Cold migration timed out (" + fmtDouble(session_.metrics.totalDurationMs) + " ms)",
+                            hypervisor, nowTick);
+                return;
+            }
+            session_.state = MigrationState::TransferringState;
+            session_.statusDetail = "Cold migration paused " + vm.name + " and transferred " + fmtDouble(inputMiB) +
+                                    " MiB offline in " + fmtDouble(durationMs) + " ms";
+            recordTimeline(MigrationState::TransferringState, session_.statusDetail, nowTick);
+            return;
+        }
+
+        if (cfg.mode == MigrationMode::PostCopy) {
+            if (releaseVmCores_) releaseVmCores_(vm.id);
+            const double fullMiB = static_cast<double>(cfg.vmMemoryMiB);
+            const double minimalStubMiB = std::min(fullMiB, 4.0);  // CPU/EPT descriptor + bootstrap working-set stub
+            const double remainMiB = std::max(0.0, fullMiB - minimalStubMiB);
+            const double stubMs = (minimalStubMiB / cfg.bandwidthMiBPerSec) * 1000.0;
+            const double pullMs = (remainMiB / cfg.bandwidthMiBPerSec) * 1000.0;
+
+            MigrationIterationRecord recStub;
+            recStub.iteration = 0;
+            recStub.phase = "POSTCOPY_MINIMAL_CONTEXT";
+            recStub.inputDirtyMiB = minimalStubMiB;
+            recStub.transferredMiB = minimalStubMiB;
+            recStub.pagesTransferred = mibToPages(minimalStubMiB, cfg.pageSizeBytes);
+            recStub.dirtyMiBGenerated = 0.0;
+            recStub.remainingDirtyMiB = remainMiB;
+            recStub.durationMs = stubMs;
+            recStub.vmPaused = true;
+            session_.iterations.push_back(recStub);
+
+            MigrationIterationRecord recPull;
+            recPull.iteration = 1;
+            recPull.phase = "POSTCOPY_DEMAND_FETCH";
+            recPull.inputDirtyMiB = remainMiB;
+            recPull.transferredMiB = remainMiB;
+            recPull.pagesTransferred = mibToPages(remainMiB, cfg.pageSizeBytes);
+            recPull.dirtyMiBGenerated = 0.0;
+            recPull.remainingDirtyMiB = 0.0;
+            recPull.durationMs = pullMs;
+            recPull.vmPaused = false;
+            session_.iterations.push_back(recPull);
+
+            session_.metrics.totalTransferredMiB += fullMiB;
+            session_.metrics.totalPagesTransferred += recStub.pagesTransferred + recPull.pagesTransferred;
+            session_.metrics.remainingDirtyMiB = 0.0;
+            session_.metrics.downtimeMs += stubMs;
+            session_.metrics.totalDurationMs += stubMs + pullMs;
+
+            if (cfg.failureInjection == "network_drop") {
+                failSession("Network fault during Post-Copy demand page fetch (split-brain recovery risk)",
+                            hypervisor, nowTick);
+                return;
+            }
+            if (cfg.failureInjection == "timeout" || session_.metrics.totalDurationMs > cfg.timeoutMs) {
+                failSession("Post-copy migration exceeded timeout threshold", hypervisor, nowTick);
+                return;
+            }
+            session_.state = MigrationState::TransferringState;
+            session_.statusDetail = "Post-Copy transferred minimal execution stub (" + fmtDouble(minimalStubMiB) +
+                                    " MiB, downtime=" + fmtDouble(stubMs) + " ms); fetching " +
+                                    fmtDouble(remainMiB) + " MiB asynchronously";
+            recordTimeline(MigrationState::TransferringState, session_.statusDetail, nowTick);
+            return;
+        }
+
+        // Initial round 0 (Live Pre-Copy / Warm): transfer full VM memory while VM continues running & dirtying pages
         const double inputMiB = static_cast<double>(cfg.vmMemoryMiB);
         const double durationSec = inputMiB / cfg.bandwidthMiBPerSec;
         const double durationMs = durationSec * 1000.0;
-        const double dirtyGeneratedMiB = std::min(inputMiB, durationSec * cfg.dirtyPageRateMiBPerSec);
+        const double warmFactor = (cfg.mode == MigrationMode::Warm) ? 0.25 : 1.0;
+        const double dirtyGeneratedMiB = std::min(inputMiB, durationSec * cfg.dirtyPageRateMiBPerSec * warmFactor);
 
         MigrationIterationRecord rec;
         rec.iteration = 0;
-        rec.phase = "COPYING_MEMORY";
+        rec.phase = (cfg.mode == MigrationMode::Warm) ? "WARM_PRECOPY" : "COPYING_MEMORY";
         rec.inputDirtyMiB = inputMiB;
         rec.transferredMiB = inputMiB;
         rec.pagesTransferred = mibToPages(inputMiB, cfg.pageSizeBytes);
@@ -182,7 +329,7 @@ void MigrationManager::stepSinglePhase(HostManager& hosts, Hypervisor& hyperviso
         rec.dirtyPagesGenerated = mibToPages(dirtyGeneratedMiB, cfg.pageSizeBytes);
         rec.remainingDirtyMiB = dirtyGeneratedMiB;
         rec.durationMs = durationMs;
-        rec.vmPaused = false;
+        rec.vmPaused = (cfg.mode == MigrationMode::Warm);
         session_.iterations.push_back(rec);
 
         session_.metrics.totalTransferredMiB += rec.transferredMiB;
@@ -196,6 +343,14 @@ void MigrationManager::stepSinglePhase(HostManager& hosts, Hypervisor& hyperviso
             failSession("Migration timed out during initial memory copy (" +
                             fmtDouble(session_.metrics.totalDurationMs) + " ms > " + fmtDouble(cfg.timeoutMs) + " ms)",
                         hypervisor, nowTick);
+            return;
+        }
+
+        if (cfg.mode == MigrationMode::Warm) {
+            session_.state = MigrationState::StopAndCopy;
+            session_.statusDetail = "Warm migration quiesced VM and prepares final Stop-and-Copy for " +
+                                    fmtDouble(dirtyGeneratedMiB) + " MiB remaining dirty pages";
+            recordTimeline(MigrationState::StopAndCopy, session_.statusDetail, nowTick);
             return;
         }
 
@@ -313,7 +468,8 @@ void MigrationManager::stepSinglePhase(HostManager& hosts, Hypervisor& hyperviso
     }
 
     if (session_.state == MigrationState::TransferringState) {
-        const double stateMs = cfg.stopAndCopyOverheadMs * 0.6;
+        const double factor = (cfg.mode == MigrationMode::PostCopy) ? 0.25 : 0.6;
+        const double stateMs = cfg.stopAndCopyOverheadMs * factor;
         session_.metrics.downtimeMs += stateMs;
         session_.metrics.totalDurationMs += stateMs;
 
@@ -325,7 +481,8 @@ void MigrationManager::stepSinglePhase(HostManager& hosts, Hypervisor& hyperviso
     }
 
     if (session_.state == MigrationState::ActivatingDestination) {
-        const double actMs = cfg.stopAndCopyOverheadMs * 0.4;
+        const double factor = (cfg.mode == MigrationMode::PostCopy) ? 0.15 : 0.4;
+        const double actMs = cfg.stopAndCopyOverheadMs * factor;
         session_.metrics.downtimeMs += actMs;
         session_.metrics.totalDurationMs += actMs;
 
@@ -345,6 +502,9 @@ void MigrationManager::stepSinglePhase(HostManager& hosts, Hypervisor& hyperviso
             vc.hostId = dstHost.id;
             vc.lastCoreId.reset();
             vc.affinityCores.clear();
+        }
+        if (onDestinationActivated_) {
+            onDestinationActivated_(vm.id, srcHost.id, dstHost.id, nowTick);
         }
 
         session_.metrics.transferEfficiencyPct =

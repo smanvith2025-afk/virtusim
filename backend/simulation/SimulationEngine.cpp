@@ -17,6 +17,23 @@ const char* toString(SimRunState s) noexcept {
     return "stopped";
 }
 
+const char* toString(HypervisorType t) noexcept {
+    switch (t) {
+        case HypervisorType::Type1: return "type1_bare_metal";
+        case HypervisorType::Type2: return "type2_hosted";
+    }
+    return "type1_bare_metal";
+}
+
+const char* toString(CpuVirtMode m) noexcept {
+    switch (m) {
+        case CpuVirtMode::TrapAndEmulate: return "trap_and_emulate";
+        case CpuVirtMode::BinaryTranslation: return "binary_translation";
+        case CpuVirtMode::HardwareAssisted: return "hardware_assisted";
+    }
+    return "hardware_assisted";
+}
+
 const char* toString(ContextSwitchReason r) noexcept {
     switch (r) {
         case ContextSwitchReason::QuantumExpired: return "quantum_expired";
@@ -49,10 +66,19 @@ ContextSwitchReason preemptToSwitchReason(PreemptReason pr) noexcept {
     switch (pr) {
         case PreemptReason::QuantumExpired: return ContextSwitchReason::QuantumExpired;
         case PreemptReason::PriorityPreemption: return ContextSwitchReason::PriorityPreemption;
+        case PreemptReason::ShortestRemainingPreemption: return ContextSwitchReason::PriorityPreemption;
         case PreemptReason::FairnessRotation: return ContextSwitchReason::SchedulerSelection;
         case PreemptReason::None: return ContextSwitchReason::SchedulerSelection;
     }
     return ContextSwitchReason::SchedulerSelection;
+}
+
+std::uint32_t activeWorkloadsForVm(const WorkloadManager& wm, Id vmId) noexcept {
+    std::uint32_t count = 0;
+    for (const Workload& w : wm.all()) {
+        if (w.vmId == vmId && w.state != WorkloadState::Completed) ++count;
+    }
+    return count;
 }
 
 }  // namespace
@@ -71,6 +97,14 @@ SimulationEngine::SimulationEngine(EngineConfig config)
         ev.timeUs = clock_.nowUs();
         publish(std::move(ev));
     });
+    paging_.setEventSink([this](SimEvent ev) {
+        ev.tick = clock_.tick();
+        ev.timeUs = clock_.nowUs();
+        publish(std::move(ev));
+    });
+    paging_.setTlbShootdownCallback([this](Id vmId, std::uint64_t vpn, const std::string& reason, Tick nowTick) {
+        memory_.shootdownTlb(vmId, vpn, reason, nowTick);
+    });
     migration_.setEventSink([this](SimEvent ev) {
         ev.tick = clock_.tick();
         ev.timeUs = clock_.nowUs();
@@ -79,6 +113,26 @@ SimulationEngine::SimulationEngine(EngineConfig config)
     migration_.setReleaseVmCoresCallback([this](Id vmId) {
         VirtualMachine& vm = hypervisor_.vm(vmId);
         releaseVmFromCores(vm, ContextSwitchReason::VcpuBlocked);
+    });
+    migration_.setOnDestinationActivatedCallback([this](Id vmId, Id /*srcHostId*/, Id dstHostId, Tick nowTick) {
+        const VirtualMachine& vm = hypervisor_.vm(vmId);
+        security_.registerVmBoundary(vm.id, vm.name, dstHostId,
+                                     static_cast<std::uint32_t>(vm.vcpuIds.size()), vm.ramMiB,
+                                     nowTick, clock_.nowUs(), false);
+        memory_.shootdownTlb(vm.id, std::nullopt, "VM migration activated on Host " + std::to_string(dstHostId),
+                             nowTick);
+        storage_.reassignVmHost(vm.id, dstHostId, nowTick);
+        network_.reassignVmHost(vm.id, dstHostId, nowTick);
+    });
+    storage_.setEventSink([this](SimEvent ev) {
+        ev.tick = clock_.tick();
+        ev.timeUs = clock_.nowUs();
+        publish(std::move(ev));
+    });
+    network_.setEventSink([this](SimEvent ev) {
+        ev.tick = clock_.tick();
+        ev.timeUs = clock_.nowUs();
+        publish(std::move(ev));
     });
     security_.setEventSink([this](SimEvent ev) {
         ev.tick = clock_.tick();
@@ -104,8 +158,18 @@ void SimulationEngine::reset(std::optional<std::uint64_t> seed, std::optional<Si
     hypervisor_.clear();
     hosts_.clear();
     memory_.reset();
+    paging_.reset();
     migration_.reset();
+    storage_.reset();
+    network_.reset();
     security_.reset();
+    cpuVirt_.vmEntries = 0;
+    cpuVirt_.vmExits = 0;
+    cpuVirt_.ringTraps = 0;
+    cpuVirt_.translatedBlocks = 0;
+    cpuVirt_.lastTrapInstruction.clear();
+    vmSnapshots_.clear();
+    nextSnapshotId_ = 1;
     contextSwitches_.clear();
     timeline_.clear();
     clock_.reset(config_.timestepUs);
@@ -116,6 +180,18 @@ void SimulationEngine::reset(std::optional<std::uint64_t> seed, std::optional<Si
     e.value = seed_;
     e.detail = "simulation reset; seed=" + std::to_string(seed_) + ", scheduler=" + std::string(scheduler_->name());
     publish(std::move(e));
+}
+
+void SimulationEngine::resetSecurity() {
+    const bool hasLiveVms = hypervisor_.activeVmCount() > 0;
+    security_.reset(!hasLiveVms);
+    if (!hasLiveVms) return;
+    for (const VirtualMachine& vm : hypervisor_.vms()) {
+        if (vm.deleted) continue;
+        security_.registerVmBoundary(vm.id, vm.name, vm.hostId, static_cast<std::uint32_t>(vm.vcpuIds.size()),
+                                     vm.ramMiB, clock_.tick(), clock_.nowUs(), false);
+        security_.updateVmWorkloadCount(vm.id, activeWorkloadsForVm(workloads_, vm.id));
+    }
 }
 
 void SimulationEngine::startSimulation() {
@@ -161,6 +237,44 @@ void SimulationEngine::setSchedulerConfig(SchedulerConfig cfg) {
     config_.scheduler = scheduler_->config();
 }
 
+void SimulationEngine::configureHypervisor(HypervisorType type, CpuVirtMode mode) {
+    cpuVirt_.hypervisorType = type;
+    cpuVirt_.mode = mode;
+    SimEvent e = makeEvent(EventType::HypervisorModeChanged);
+    e.detail = std::string("hypervisor=") + toString(type) + ", virtMode=" + toString(mode);
+    publish(std::move(e));
+}
+
+void SimulationEngine::simulateCpuTrap(Id vmId, const std::string& instruction) {
+    const VirtualMachine& vm = hypervisor_.vm(vmId);
+    if (instruction.empty()) throw SimError(ErrorCode::InvalidArgument, "instruction must not be empty");
+    ++cpuVirt_.ringTraps;
+    ++cpuVirt_.vmExits;
+    ++cpuVirt_.vmEntries;
+    if (cpuVirt_.mode == CpuVirtMode::BinaryTranslation) ++cpuVirt_.translatedBlocks;
+    cpuVirt_.lastTrapInstruction = instruction;
+
+    SimEvent e = makeEvent(EventType::VmExitTrapped);
+    e.hostId = vm.hostId;
+    e.vmId = vm.id;
+    e.value = cpuVirt_.vmExits;
+    e.detail = vm.name + " trapped sensitive instruction '" + instruction + "' (" + toString(cpuVirt_.mode) + ")";
+    publish(std::move(e));
+}
+
+const PhysicalCore& SimulationEngine::toggleCoreDisabled(Id coreId) {
+    PhysicalCore& core = hosts_.core(coreId);
+    if (core.state == CoreState::Disabled) {
+        core.state = CoreState::Idle;
+    } else {
+        if (core.vcpuId || core.state == CoreState::Switching) {
+            throw SimError(ErrorCode::InvalidState, "cannot disable core while executing or switching vCPU");
+        }
+        core.state = CoreState::Disabled;
+    }
+    return core;
+}
+
 // ---------------------------------------------------------------------------
 // Entity Commands
 // ---------------------------------------------------------------------------
@@ -177,6 +291,21 @@ const Host& SimulationEngine::createHost(const CreateHostRequest& req) {
 }
 
 const VirtualMachine& SimulationEngine::createVm(const CreateVmRequest& req) {
+    const Host& host = hosts_.get(req.hostId);  // Ensure valid host before quota checks.
+    const auto& quota = security_.defaultQuota();
+    if (security_.policy().enforceVcpuQuotas && req.vcpus > quota.maxVcpus) {
+        std::string reason = "VM '" + req.name + "' requested " + std::to_string(req.vcpus) +
+                             " vCPUs exceeding VCPU_QUOTA (" + std::to_string(quota.maxVcpus) + ")";
+        security_.recordQuotaDenial(std::nullopt, "VCPU_QUOTA", "CREATE_VM", reason, clock_.tick(), clock_.nowUs());
+        throw SimError(ErrorCode::CapacityExceeded, reason);
+    }
+    if (security_.policy().enforceMemoryQuotas && req.ramMiB > quota.maxRamMiB) {
+        std::string reason = "VM '" + req.name + "' requested " + std::to_string(req.ramMiB) +
+                             " MiB RAM exceeding RAM_QUOTA (" + std::to_string(quota.maxRamMiB) + " MiB)";
+        security_.recordQuotaDenial(std::nullopt, "RAM_QUOTA", "CREATE_VM", reason, clock_.tick(), clock_.nowUs());
+        throw SimError(ErrorCode::CapacityExceeded, reason);
+    }
+    (void)host;
     const VirtualMachine& vm = hypervisor_.createVm(req.name, req.hostId, req.vcpus, req.ramMiB,
                                                     req.priority, req.weight, req.startImmediately);
     security_.registerVmBoundary(vm.id, vm.name, vm.hostId, static_cast<std::uint32_t>(vm.vcpuIds.size()),
@@ -261,9 +390,120 @@ const VirtualMachine& SimulationEngine::pauseVm(Id vmId) {
 
 const VirtualMachine& SimulationEngine::resumeVm(Id vmId) {
     VirtualMachine& vm = hypervisor_.vm(vmId);
-    if (vm.state != VmState::Paused)
-        throw SimError(ErrorCode::InvalidState, "vm '" + vm.name + "' must be paused to resume");
+    if (vm.state != VmState::Paused && vm.state != VmState::Suspended)
+        throw SimError(ErrorCode::InvalidState, "vm '" + vm.name + "' must be paused or suspended to resume");
     vm.state = VmState::Running;
+    return vm;
+}
+
+const VirtualMachine& SimulationEngine::suspendVm(Id vmId) {
+    VirtualMachine& vm = hypervisor_.vm(vmId);
+    if (vm.state != VmState::Running && vm.state != VmState::Paused)
+        throw SimError(ErrorCode::InvalidState, "vm '" + vm.name + "' must be running or paused to suspend");
+    releaseVmFromCores(vm, ContextSwitchReason::VcpuBlocked);
+    vm.state = VmState::Suspended;
+    SimEvent e = makeEvent(EventType::VmSuspended);
+    e.hostId = vm.hostId;
+    e.vmId = vm.id;
+    e.value = vm.ramMiB;
+    e.detail = "vm '" + vm.name + "' suspended (memory state retained: " + std::to_string(vm.ramMiB) + " MiB)";
+    publish(std::move(e));
+    return vm;
+}
+
+const VmSnapshotRecord& SimulationEngine::snapshotVm(Id vmId, const std::string& label) {
+    const VirtualMachine& vm = hypervisor_.vm(vmId);
+    if (label.empty()) throw SimError(ErrorCode::InvalidArgument, "snapshot label must not be empty");
+    VmSnapshotRecord rec;
+    rec.id = nextSnapshotId_++;
+    rec.vmId = vm.id;
+    rec.label = label;
+    rec.tick = clock_.tick();
+    rec.timeUs = clock_.nowUs();
+    rec.hostId = vm.hostId;
+    rec.vcpuCount = static_cast<std::uint32_t>(vm.vcpuIds.size());
+    rec.ramMiB = vm.ramMiB;
+    rec.capturedState = vm.state;
+    rec.priority = vm.priority;
+    rec.weight = vm.weight;
+    vmSnapshots_.push_back(rec);
+
+    SimEvent e = makeEvent(EventType::VmSnapshotCreated);
+    e.hostId = vm.hostId;
+    e.vmId = vm.id;
+    e.value = rec.id;
+    e.detail = "snapshot #" + std::to_string(rec.id) + " ('" + label + "') created for " + vm.name;
+    publish(std::move(e));
+    return vmSnapshots_.back();
+}
+
+const VirtualMachine& SimulationEngine::restoreVmSnapshot(Id vmId, Id snapshotId) {
+    VirtualMachine& vm = hypervisor_.vm(vmId);
+    const auto it = std::find_if(vmSnapshots_.begin(), vmSnapshots_.end(), [&](const VmSnapshotRecord& s) {
+        return s.id == snapshotId && s.vmId == vmId;
+    });
+    if (it == vmSnapshots_.end())
+        throw SimError(ErrorCode::NotFound, "snapshot " + std::to_string(snapshotId) + " not found for vm " + std::to_string(vmId));
+    releaseVmFromCores(vm, ContextSwitchReason::VcpuBlocked);
+    if (it->ramMiB != vm.ramMiB) resizeVm(vmId, it->ramMiB);
+    vm.priority = it->priority;
+    vm.weight = it->weight;
+    vm.state = it->capturedState == VmState::Migrating ? VmState::Paused : it->capturedState;
+
+    SimEvent e = makeEvent(EventType::VmSnapshotRestored);
+    e.hostId = vm.hostId;
+    e.vmId = vm.id;
+    e.value = snapshotId;
+    e.detail = "restored snapshot #" + std::to_string(snapshotId) + " ('" + it->label + "') on " + vm.name;
+    publish(std::move(e));
+    return vm;
+}
+
+const VirtualMachine& SimulationEngine::cloneVm(Id vmId, const std::string& newName, std::optional<Id> targetHostId) {
+    const VirtualMachine src = hypervisor_.vm(vmId);  // Copy before createVm potentially reallocates hypervisor_.vms_.
+    CreateVmRequest req;
+    req.name = newName;
+    req.hostId = targetHostId.value_or(src.hostId);
+    req.vcpus = static_cast<std::uint32_t>(src.vcpuIds.size());
+    req.ramMiB = src.ramMiB;
+    req.priority = src.priority;
+    req.weight = src.weight;
+    req.startImmediately = false;
+    const VirtualMachine& cloned = createVm(req);
+    paging_.seedCowFork(vmId, cloned.id, 4, clock_.tick());
+
+    SimEvent e = makeEvent(EventType::VmCloned);
+    e.hostId = cloned.hostId;
+    e.vmId = cloned.id;
+    e.value = vmId;
+    e.detail = "cloned vm '" + src.name + "' -> '" + cloned.name + "' (" + std::to_string(cloned.ramMiB) + " MiB)";
+    publish(std::move(e));
+    return cloned;
+}
+
+const VirtualMachine& SimulationEngine::resizeVm(Id vmId, std::uint32_t newRamMiB) {
+    VirtualMachine& vm = hypervisor_.vm(vmId);
+    if (newRamMiB < hypervisor_.limits().minRamMiB)
+        throw SimError(ErrorCode::InvalidArgument, "ramMiB must be >= " + std::to_string(hypervisor_.limits().minRamMiB));
+    const auto quota = security_.quotaForVm(vmId);
+    if (security_.policy().enforceMemoryQuotas && newRamMiB > quota.maxRamMiB) {
+        std::string reason = "VM '" + vm.name + "' resize to " + std::to_string(newRamMiB) +
+                             " MiB exceeds RAM_QUOTA (" + std::to_string(quota.maxRamMiB) + " MiB)";
+        security_.recordQuotaDenial(vmId, "RAM_QUOTA", "RESIZE_VM", reason, clock_.tick(), clock_.nowUs());
+        throw SimError(ErrorCode::CapacityExceeded, reason);
+    }
+    Host& host = hosts_.get(vm.hostId);
+    if (newRamMiB > vm.ramMiB) {
+        const std::uint32_t delta = newRamMiB - vm.ramMiB;
+        if (delta > host.freeRamMiB())
+            throw SimError(ErrorCode::CapacityExceeded, "host '" + host.name + "' lacks " + std::to_string(delta) + " MiB free RAM");
+        host.allocatedRamMiB += delta;
+    } else {
+        host.allocatedRamMiB -= (vm.ramMiB - newRamMiB);
+    }
+    vm.ramMiB = newRamMiB;
+    security_.registerVmBoundary(vm.id, vm.name, vm.hostId, static_cast<std::uint32_t>(vm.vcpuIds.size()),
+                                 vm.ramMiB, clock_.tick(), clock_.nowUs(), false);
     return vm;
 }
 
@@ -295,13 +535,28 @@ void SimulationEngine::deleteVm(Id vmId) {
                            "cannot delete VM '" + vmRef.name + "' with incomplete workloads");
     }
     hypervisor_.deleteVm(vmId);
+    paging_.releaseVmFrames(vmId, clock_.tick());
+    memory_.flushTlb(vmId, clock_.tick());
+    storage_.removeVmDisks(vmId, clock_.tick());
+    network_.removeVmVnics(vmId, clock_.tick());
     security_.removeVmBoundary(vmId);
 }
 
 const VirtualCpu& SimulationEngine::addVcpu(Id vmId, std::optional<int> priority,
                                             std::optional<std::uint32_t> weight) {
+    const VirtualMachine& existingVm = hypervisor_.vm(vmId);
+    const auto quota = security_.quotaForVm(vmId);
+    if (security_.policy().enforceVcpuQuotas && existingVm.vcpuIds.size() + 1 > quota.maxVcpus) {
+        std::string reason = "VM '" + existingVm.name + "' adding vCPU (" +
+                             std::to_string(existingVm.vcpuIds.size() + 1) + ") exceeds VCPU_QUOTA (" +
+                             std::to_string(quota.maxVcpus) + ")";
+        security_.recordQuotaDenial(vmId, "VCPU_QUOTA", "ADD_VCPU", reason, clock_.tick(), clock_.nowUs());
+        throw SimError(ErrorCode::CapacityExceeded, reason);
+    }
     const VirtualCpu& vcpu = hypervisor_.addVcpu(vmId, priority, weight);
     const VirtualMachine& vm = hypervisor_.vm(vmId);
+    security_.registerVmBoundary(vm.id, vm.name, vm.hostId, static_cast<std::uint32_t>(vm.vcpuIds.size()),
+                                 vm.ramMiB, clock_.tick(), clock_.nowUs(), false);
     SimEvent e = makeEvent(EventType::VcpuCreated);
     e.hostId = vm.hostId;
     e.vmId = vm.id;
@@ -342,8 +597,20 @@ const Workload& SimulationEngine::createWorkload(const CreateWorkloadRequest& re
     if (workloads_.all().size() >= workloads_.limits().maxWorkloads)
         throw SimError(ErrorCode::CapacityExceeded,
                        "workload limit reached (" + std::to_string(workloads_.limits().maxWorkloads) + ")");
+    if (req.burstTicks && (*req.burstTicks == 0 || *req.burstTicks > workloads_.limits().maxBurstTicks))
+        throw SimError(ErrorCode::InvalidArgument,
+                       "burstTicks must be in [1, " + std::to_string(workloads_.limits().maxBurstTicks) + "]");
     if (req.priority < 0 || req.priority > 99) throw SimError(ErrorCode::InvalidArgument, "priority must be in [0, 99]");
     if (req.weight < 1 || req.weight > 10000) throw SimError(ErrorCode::InvalidArgument, "weight must be in [1, 10000]");
+
+    const std::uint32_t activeForVm = activeWorkloadsForVm(workloads_, req.vmId);
+    const auto quota = security_.quotaForVm(req.vmId);
+    if (security_.policy().enforceWorkloadQuotas && activeForVm + 1 > quota.maxActiveWorkloads) {
+        std::string reason = "VM '" + vm.name + "' active workloads (" + std::to_string(activeForVm + 1) +
+                             ") exceeds WORKLOAD_QUOTA (" + std::to_string(quota.maxActiveWorkloads) + ")";
+        security_.recordQuotaDenial(req.vmId, "WORKLOAD_QUOTA", "CREATE_WORKLOAD", reason, now, clock_.nowUs());
+        throw SimError(ErrorCode::CapacityExceeded, reason);
+    }
 
     const bool fromRng = !req.burstTicks.has_value();
     const std::uint64_t burst =
@@ -351,6 +618,7 @@ const Workload& SimulationEngine::createWorkload(const CreateWorkloadRequest& re
 
     const Workload& w =
         workloads_.create(req.vmId, req.name, burst, arrival, req.priority, fromRng, req.targetVcpuId, req.weight);
+    security_.updateVmWorkloadCount(req.vmId, activeForVm + 1);
     SimEvent e = makeEvent(EventType::WorkloadCreated);
     e.vmId = w.vmId;
     e.hostId = vm.hostId;
@@ -361,6 +629,92 @@ const Workload& SimulationEngine::createWorkload(const CreateWorkloadRequest& re
                " arrival=t" + std::to_string(w.arrivalTick);
     publish(std::move(e));
     return w;
+}
+
+const Workload& SimulationEngine::updateWorkload(Id workloadId, const UpdateWorkloadRequest& req) {
+    Workload& existing = workloads_.get(workloadId);
+    if ((existing.state != WorkloadState::Pending && existing.state != WorkloadState::Ready) ||
+        existing.vcpuId.has_value()) {
+        throw SimError(ErrorCode::InvalidState,
+                       "workload '" + existing.name + "' can only be edited while Pending or Ready and unbound");
+    }
+
+    const Id prevVmId = existing.vmId;
+    const Id nextVmId = req.vmId.value_or(prevVmId);
+    const VirtualMachine& vm = hypervisor_.vm(nextVmId);
+    if (vm.state != VmState::Running && vm.state != VmState::Created && vm.state != VmState::Paused)
+        throw SimError(ErrorCode::InvalidState, "vm '" + vm.name + "' is not active");
+
+    std::optional<Id> nextTargetVcpu = req.clearTargetVcpu ? std::nullopt : (req.targetVcpuId ? req.targetVcpuId : existing.targetVcpuId);
+    if (req.vmId && *req.vmId != prevVmId && !req.targetVcpuId) nextTargetVcpu.reset();
+    if (vm.state != VmState::Running && !nextTargetVcpu.has_value())
+        throw SimError(ErrorCode::InvalidState, "vm '" + vm.name + "' is not running");
+    if (nextTargetVcpu) {
+        const VirtualCpu& vc = hypervisor_.vcpu(*nextTargetVcpu);
+        if (vc.vmId != vm.id)
+            throw SimError(ErrorCode::InvalidArgument,
+                           "targetVcpuId " + std::to_string(*nextTargetVcpu) + " does not belong to vm " + std::to_string(vm.id));
+    }
+
+    const Tick now = clock_.tick();
+    const Tick nextArrival = req.arrivalTick.value_or(existing.arrivalTick);
+    if (nextArrival < now)
+        throw SimError(ErrorCode::InvalidArgument,
+                       "arrivalTick " + std::to_string(nextArrival) + " is in the past (now=" + std::to_string(now) + ")");
+
+    if (nextVmId != prevVmId && security_.policy().enforceWorkloadQuotas) {
+        const std::uint32_t activeForNew = activeWorkloadsForVm(workloads_, nextVmId);
+        const auto quota = security_.quotaForVm(nextVmId);
+        if (activeForNew + 1 > quota.maxActiveWorkloads) {
+            std::string reason = "VM '" + vm.name + "' active workloads (" + std::to_string(activeForNew + 1) +
+                                 ") exceeds WORKLOAD_QUOTA (" + std::to_string(quota.maxActiveWorkloads) + ")";
+            security_.recordQuotaDenial(nextVmId, "WORKLOAD_QUOTA", "UPDATE_WORKLOAD", reason, now, clock_.nowUs());
+            throw SimError(ErrorCode::CapacityExceeded, reason);
+        }
+    }
+
+    const std::string nextName = req.name.value_or(existing.name);
+    const std::uint64_t nextBurst = req.burstTicks.value_or(existing.burstTicks);
+    const int nextPriority = req.priority.value_or(existing.priority);
+    const std::uint32_t nextWeight = req.weight.value_or(existing.weight);
+
+    Workload& updated = workloads_.update(workloadId, nextName, nextBurst, nextArrival, nextPriority, nextWeight,
+                                          nextVmId, nextTargetVcpu);
+    updated.state = (updated.arrivalTick <= now) ? WorkloadState::Ready : WorkloadState::Pending;
+    if (updated.state == WorkloadState::Ready && updated.readyOrderSeq == 0) {
+        updated.readyOrderSeq = nextReadyOrderSeq_++;
+    }
+    if (nextVmId != prevVmId) {
+        security_.updateVmWorkloadCount(prevVmId, activeWorkloadsForVm(workloads_, prevVmId));
+    }
+    security_.updateVmWorkloadCount(nextVmId, activeWorkloadsForVm(workloads_, nextVmId));
+    return updated;
+}
+
+void SimulationEngine::deleteWorkload(Id workloadId) {
+    const Workload& existing = workloads_.get(workloadId);
+    if (existing.state == WorkloadState::Running || existing.vcpuId.has_value()) {
+        throw SimError(ErrorCode::InvalidState,
+                       "cannot delete workload '" + existing.name + "' while running or bound to a vCPU");
+    }
+    const Id vmId = existing.vmId;
+    workloads_.remove(workloadId);
+    security_.updateVmWorkloadCount(vmId, activeWorkloadsForVm(workloads_, vmId));
+}
+
+std::uint32_t SimulationEngine::clearWorkloads() {
+    for (const Workload& w : workloads_.all()) {
+        if (w.state == WorkloadState::Running || w.vcpuId.has_value()) {
+            throw SimError(ErrorCode::InvalidState,
+                           "cannot clear workloads while workload '" + w.name + "' is running or bound to a vCPU");
+        }
+    }
+    const std::uint32_t removed = static_cast<std::uint32_t>(workloads_.all().size());
+    workloads_.clear();
+    for (const VirtualMachine& vm : hypervisor_.vms()) {
+        if (!vm.deleted) security_.updateVmWorkloadCount(vm.id, 0);
+    }
+    return removed;
 }
 
 std::vector<Workload> SimulationEngine::generateWorkloads(const GenerateWorkloadsRequest& req) {
@@ -389,6 +743,25 @@ std::vector<Workload> SimulationEngine::generateWorkloads(const GenerateWorkload
     if (workloads_.all().size() + req.count > workloads_.limits().maxWorkloads)
         throw SimError(ErrorCode::CapacityExceeded, "workload limit would be exceeded");
 
+    if (security_.policy().enforceWorkloadQuotas) {
+        std::unordered_map<Id, std::uint32_t> plannedPerVm;
+        for (std::uint32_t i = 0; i < req.count; ++i) {
+            ++plannedPerVm[targetVms[i % targetVms.size()]];
+        }
+        for (const auto& [vmId, addCount] : plannedPerVm) {
+            const std::uint32_t current = activeWorkloadsForVm(workloads_, vmId);
+            const auto quota = security_.quotaForVm(vmId);
+            if (current + addCount > quota.maxActiveWorkloads) {
+                std::string reason = "VM '" + hypervisor_.vm(vmId).name + "' workload generation (" +
+                                     std::to_string(current + addCount) + ") exceeds WORKLOAD_QUOTA (" +
+                                     std::to_string(quota.maxActiveWorkloads) + ")";
+                security_.recordQuotaDenial(vmId, "WORKLOAD_QUOTA", "GENERATE_WORKLOADS", reason, clock_.tick(),
+                                            clock_.nowUs());
+                throw SimError(ErrorCode::CapacityExceeded, reason);
+            }
+        }
+    }
+
     std::vector<Workload> created;
     created.reserve(req.count);
     const Tick baseTick = clock_.tick();
@@ -401,6 +774,7 @@ std::vector<Workload> SimulationEngine::generateWorkloads(const GenerateWorkload
         const std::string name = req.prefix + "-" + std::to_string(workloads_.all().size() + 1);
 
         const Workload& w = workloads_.create(vmId, name, burst, arrival, prio, true, std::nullopt, 100);
+        security_.updateVmWorkloadCount(vmId, activeWorkloadsForVm(workloads_, vmId));
         const VirtualMachine& vm = hypervisor_.vm(vmId);
         SimEvent e = makeEvent(EventType::WorkloadCreated);
         e.vmId = w.vmId;
@@ -413,6 +787,38 @@ std::vector<Workload> SimulationEngine::generateWorkloads(const GenerateWorkload
         created.push_back(w);
     }
     return created;
+}
+
+const Workload& SimulationEngine::blockWorkload(Id workloadId, std::uint64_t waitTicks) {
+    if (waitTicks == 0 || waitTicks > 1000)
+        throw SimError(ErrorCode::InvalidArgument, "block waitTicks must be in [1, 1000]");
+    Workload& w = workloads_.get(workloadId);
+    if (w.state != WorkloadState::Running && w.state != WorkloadState::Ready)
+        throw SimError(ErrorCode::InvalidState, "workload must be ready or running to block");
+    if (w.vcpuId) {
+        VirtualCpu& vcpu = hypervisor_.vcpu(*w.vcpuId);
+        if (vcpu.coreId) {
+            PhysicalCore& core = hosts_.core(*vcpu.coreId);
+            core.vcpuId.reset();
+            core.state = CoreState::Idle;
+            vcpu.coreId.reset();
+        }
+        vcpu.workloadId.reset();
+        vcpu.state = VcpuState::Idle;
+        vcpu.quantumUsedTicks = 0;
+        w.vcpuId.reset();
+    }
+    w.state = WorkloadState::Blocked;
+    w.ioWaitTicksRemaining = waitTicks;
+    const VirtualMachine& vm = hypervisor_.vm(w.vmId);
+    SimEvent e = makeEvent(EventType::WorkloadBlocked);
+    e.hostId = vm.hostId;
+    e.vmId = w.vmId;
+    e.workloadId = w.id;
+    e.value = waitTicks;
+    e.detail = "workload '" + w.name + "' entered blocked I/O queue (" + std::to_string(waitTicks) + " ticks)";
+    publish(std::move(e));
+    return w;
 }
 
 StepResult SimulationEngine::step(std::uint64_t ticks) {
@@ -472,7 +878,28 @@ void SimulationEngine::tickOnce() {
 }
 
 void SimulationEngine::admitArrivals(Tick now) {
+    const auto& cfg = scheduler_->config();
     for (Workload& w : workloads_.all()) {
+        if (w.state == WorkloadState::Blocked) {
+            if (w.ioWaitTicksRemaining > 0) {
+                --w.ioWaitTicksRemaining;
+                ++w.blockedWaitTotalTicks;
+            }
+            if (w.ioWaitTicksRemaining == 0) {
+                w.state = WorkloadState::Ready;
+                w.readyOrderSeq = nextReadyOrderSeq_++;
+                SimEvent e = makeEvent(EventType::WorkloadUnblocked);
+                e.vmId = w.vmId;
+                e.workloadId = w.id;
+                e.detail = "workload '" + w.name + "' I/O wait finished -> ready queue";
+                publish(std::move(e));
+            }
+            continue;
+        }
+        if (w.state == WorkloadState::Ready && cfg.agingEnabled) {
+            const Tick waited = now >= w.arrivalTick ? (now - w.arrivalTick) : 0;
+            if (waited > 0 && (waited % cfg.agingIntervalTicks) == 0) ++w.agingBoost;
+        }
         if (w.state != WorkloadState::Pending || w.arrivalTick > now) continue;
         w.state = WorkloadState::Ready;
         w.readyOrderSeq = nextReadyOrderSeq_++;
@@ -808,14 +1235,15 @@ void SimulationEngine::dispatchVcpusToCores(Tick now) {
             w.state = WorkloadState::Running;
             if (!w.firstRunTick) w.firstRunTick = now;
 
-            SimEvent e = makeEvent(EventType::VcpuDispatched);
-            e.hostId = host.id;
-            e.coreId = core.id;
-            e.vmId = vm.id;
-            e.vcpuId = vcpu.id;
-            e.workloadId = w.id;
-            e.detail = vm.name + "/vcpu" + std::to_string(vcpu.index) + " -> " + host.name + "/core" + std::to_string(core.index);
-            publish(std::move(e));
+            SimEvent disp = makeEvent(EventType::VcpuDispatched);
+            disp.hostId = host.id;
+            disp.coreId = core.id;
+            disp.vmId = vm.id;
+            disp.vcpuId = vcpu.id;
+            disp.workloadId = w.id;
+            disp.detail = vm.name + "/vcpu" + std::to_string(vcpu.index) + " -> " + host.name + "/core" + std::to_string(core.index);
+            publish(std::move(disp));
+            ++cpuVirt_.vmEntries;
         }
     }
 }
@@ -919,6 +1347,16 @@ void SimulationEngine::executeCores(Tick now) {
             ++vcpu.quantumUsedTicks;
             vcpu.virtualRuntime += 100.0 / static_cast<double>(std::max<std::uint32_t>(1u, vcpu.weight));
             --w.remainingTicks;
+            if (cpuVirt_.mode == CpuVirtMode::TrapAndEmulate) {
+                ++cpuVirt_.ringTraps;
+                ++cpuVirt_.vmExits;
+                ++cpuVirt_.vmEntries;
+            } else if (cpuVirt_.mode == CpuVirtMode::BinaryTranslation) {
+                ++cpuVirt_.translatedBlocks;
+            }
+            if (cpuVirt_.hypervisorType == HypervisorType::Type2) {
+                ++cpuVirt_.ringTraps;
+            }
             appendTimelineTick(core, now, CoreState::Executing, vcpu.id, vcpu.vmId, w.id);
 
             SimEvent ex = makeEvent(EventType::CoreExecuted);
@@ -935,6 +1373,7 @@ void SimulationEngine::executeCores(Tick now) {
             w.state = WorkloadState::Completed;
             w.completionTick = clock_.tick() + 1;  // Finishes at the end of this tick.
             w.vcpuId.reset();
+            security_.updateVmWorkloadCount(vcpu.vmId, activeWorkloadsForVm(workloads_, vcpu.vmId));
             SimEvent done = makeEvent(EventType::WorkloadCompleted);
             done.hostId = host.id;
             done.coreId = core.id;
@@ -1078,6 +1517,7 @@ SimulationMetrics SimulationEngine::computeMetrics() const {
             case WorkloadState::Completed: ++m.completedWorkloads; break;
             case WorkloadState::Running: ++m.runningWorkloads; break;
             case WorkloadState::Ready: ++m.readyWorkloads; break;
+            case WorkloadState::Blocked: ++m.blockedWorkloads; break;
             case WorkloadState::Pending: ++m.pendingWorkloads; break;
         }
         if (auto resp = w.responseTicks()) {
@@ -1104,6 +1544,14 @@ SimulationMetrics SimulationEngine::computeMetrics() const {
             (static_cast<double>(m.completedWorkloads) / static_cast<double>(m.totalSimulatedTicks)) * 100.0;
         const double simSeconds = static_cast<double>(m.totalSimulatedTimeUs) / 1000000.0;
         if (simSeconds > 0.0) m.throughputPerSec = static_cast<double>(m.completedWorkloads) / simSeconds;
+    }
+    if (!m.cores.empty()) {
+        double minU = 100.0, maxU = 0.0;
+        for (const auto& c : m.cores) {
+            minU = std::min(minU, c.utilizationPct);
+            maxU = std::max(maxU, c.utilizationPct);
+        }
+        m.loadBalanceImbalancePct = maxU - minU;
     }
     return m;
 }
@@ -1167,6 +1615,8 @@ void SimulationEngine::checkInvariants() const {
             invariant("workload " + std::to_string(w.id) + " running-state mismatch");
         if (w.remainingTicks > w.burstTicks) invariant("workload " + std::to_string(w.id) + " remaining > burst");
     }
+    storage_.checkInvariants();
+    network_.checkInvariants();
 }
 
 std::uint64_t SimulationEngine::stateDigest() const {

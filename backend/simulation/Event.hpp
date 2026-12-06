@@ -15,10 +15,16 @@ enum class EventType {
     SimulationStepCompleted,
     HostCreated,
     VmCreated,
+    VmSuspended,
+    VmSnapshotCreated,
+    VmSnapshotRestored,
+    VmCloned,
     VcpuCreated,
     WorkloadCreated,
     WorkloadArrived,         // Pending -> Ready (arrival tick reached).
     WorkloadAssigned,        // Workload bound to a vCPU.
+    WorkloadBlocked,         // Workload blocked on simulated I/O.
+    WorkloadUnblocked,       // Blocked -> Ready.
     VcpuReady,               // vCPU entered Ready state.
     VcpuDispatched,          // vCPU mapped onto a physical core.
     VcpuPreempted,           // vCPU preempted from a physical core.
@@ -30,6 +36,8 @@ enum class EventType {
     CoreBecameIdle,          // Physical core became idle.
     VcpuMigrated,            // vCPU dispatched onto a different core than its previous core.
     TickAdvanced,
+    HypervisorModeChanged,   // Type-1 / Type-2 or Trap/BT/VT-x updated.
+    VmExitTrapped,           // Privileged instruction trap / VM-exit simulated.
     // Memory Virtualization (P6)
     MemoryConfigured,
     PageTableUpdated,
@@ -39,6 +47,11 @@ enum class EventType {
     AddressTranslated,
     PageFaultOccurred,
     TlbFlushed,
+    // Paging & Frame Management (Phase 4)
+    PagingConfigured,
+    PageReplaced,
+    MemoryBalloonAdjusted,
+    KsmPagesDeduplicated,
     // VM Migration (P7)
     MigrationPrepared,
     MigrationStarted,
@@ -47,6 +60,14 @@ enum class EventType {
     MigrationCompleted,
     MigrationFailed,
     MigrationCancelled,
+    // I/O & Storage Virtualization (Phase 5)
+    StorageDiskCreated,
+    StorageIoProcessed,
+    StorageSnapshotCreated,
+    // Network Virtualization (Phase 5)
+    VirtualSwitchCreated,
+    PacketRouted,
+    PacketDropped,
     // Virtualization Security & Isolation (P8)
     IsolationBoundaryCreated,
     ResourceAccessGranted,

@@ -12,7 +12,7 @@ const CATEGORIES: ('All Laboratories' | LabCategory)[] = [
   'All Laboratories',
   'Core Virtualization & Topology',
   'Scheduling & Performance',
-  'Memory, Migration & Isolation',
+  'Memory, Storage, Network & Security',
 ];
 
 export function LabsCataloguePage() {

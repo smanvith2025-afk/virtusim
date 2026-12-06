@@ -1,0 +1,32 @@
+services:
+  virtusim-backend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backend
+    env_file:
+      - ../.env.backend
+    volumes:
+      - virtusim_data:/var/lib/virtusim
+    restart: unless-stopped
+    networks:
+      - virtusim_net
+
+  virtusim-frontend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      virtusim-backend:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - virtusim_net
+
+volumes:
+  virtusim_data:
+
+networks:
+  virtusim_net:
+    driver: bridge

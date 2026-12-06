@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Cpu, Layers, Sparkles } from 'lucide-react';
+import { Cpu, Sparkles } from 'lucide-react';
 import { api } from '../api/rest';
 import { engineStore, useEngine } from '../state/engineStore';
 import { ControlPanel } from '../components/command/ControlPanel';
@@ -9,7 +9,6 @@ import { KpiStrip } from '../components/command/KpiStrip';
 import { VmTable, WorkloadTable } from '../components/command/Tables';
 import { ExecutionTimeline } from '../components/timeline/ExecutionTimeline';
 import { Nexus3DCanvas } from '../components/three/Nexus3DCanvas';
-import { Panel } from '../components/ui/Panel';
 
 export function CommandCenter() {
   const snap = useEngine((s) => s.snapshot);
@@ -80,18 +79,7 @@ export function CommandCenter() {
       <div className="cc-grid">
         <div className="stack">
           {(topoView === 'both' || topoView === '3d') && (
-            <Panel
-              title="3D Virtual Data-Center & Hypervisor Mapping"
-              tag={<span className="tag cyan">live engine state</span>}
-              meta={
-                <span>
-                  <Layers size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
-                  Orbit · Zoom · Click any 3D Core to inspect
-                </span>
-              }
-            >
-              <Nexus3DCanvas snap={snap} />
-            </Panel>
+            <Nexus3DCanvas snap={snap} />
           )}
 
           {(topoView === 'both' || topoView === '2d') && <Floorplan snap={snap} />}

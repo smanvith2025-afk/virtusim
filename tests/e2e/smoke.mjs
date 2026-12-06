@@ -1,17 +1,21 @@
 // End-to-end smoke test for the real VIRTUSIM server process (REST + WebSocket).
 // Requires Node >= 22 (global fetch + WebSocket). Usage:
 //   node tests/e2e/smoke.mjs [path\to\virtusim_server.exe]
+//   node tests/e2e/smoke.mjs --url http://127.0.0.1:18080
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const exe = process.argv[2] ?? path.join(root, 'build', 'backend', 'Debug', 'virtusim_server.exe');
+const urlFlagIdx = process.argv.indexOf('--url');
+const externalUrl = urlFlagIdx !== -1 ? process.argv[urlFlagIdx + 1] : null;
+const exe = !externalUrl ? (process.argv[2] ?? path.join(root, 'build', 'backend', 'Debug', 'virtusim_server.exe')) : null;
 const PORT = 18181;
-const BASE = `http://127.0.0.1:${PORT}`;
+const BASE = externalUrl ? externalUrl.replace(/\/$/, '') : `http://127.0.0.1:${PORT}`;
+const WS_URL = BASE.replace(/^http/, 'ws') + '/ws';
 
-if (!existsSync(exe)) {
+if (exe && !existsSync(exe)) {
   console.error(`server binary not found: ${exe}`);
   process.exit(2);
 }
@@ -24,8 +28,8 @@ const check = (cond, label) => {
   else failures++;
 };
 
-const server = spawn(exe, ['--port', String(PORT), '--no-db', '--seed', '42'], { stdio: ['ignore', 'pipe', 'pipe'] });
-server.stderr.on('data', () => {});
+const server = exe ? spawn(exe, ['--port', String(PORT), '--no-db', '--seed', '42'], { stdio: ['ignore', 'pipe', 'pipe'] }) : null;
+if (server) server.stderr.on('data', () => {});
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function req(method, p, body) {
@@ -48,12 +52,15 @@ try {
     }
   }
   check(up, 'server starts and /health responds');
+  if (externalUrl) {
+    await req('POST', '/api/v1/simulation/reset', { seed: 42 });
+  }
 
   const health = await req('GET', '/api/v1/health');
   check(health.json.simulated === true && health.json.protocol === 1, 'health declares simulated protocol v1');
 
   // Open WebSocket and collect messages.
-  const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
+  const ws = new WebSocket(WS_URL);
   const msgs = [];
   ws.onmessage = (m) => msgs.push(JSON.parse(m.data));
   await new Promise((res, rej) => {
@@ -118,8 +125,8 @@ try {
   const gen = await req('POST', '/api/v1/workloads/generate', { vmId: 1, count: 4, minBurstTicks: 2, maxBurstTicks: 5 });
   check(gen.status === 201 && gen.json.workloads.length === 4, 'POST /workloads/generate creates 4 seeded workloads');
 
-  // Scheduler configuration (all 5 policies)
-  for (const alg of ['FCFS', 'RoundRobin', 'Priority', 'SJF', 'WeightedFair']) {
+  // Scheduler configuration (all 6 policies including SRTF)
+  for (const alg of ['FCFS', 'RoundRobin', 'Priority', 'SJF', 'SRTF', 'WeightedFair']) {
     const sc = await req('POST', '/api/v1/scheduler/config', { algorithm: alg, quantumTicks: 2, preemptive: true });
     check(sc.status === 200 && sc.json.schedulerConfig.algorithm === alg, `POST /scheduler/config sets ${alg}`);
   }
@@ -146,17 +153,38 @@ try {
   check(loaded.status === 200 && loaded.json.experiment.id === expId, 'GET /experiments/:id loads full experiment');
 
   const cmp = await req('POST', '/api/v1/experiments/compare', { ticks: 25, quantumTicks: 2, saveToDb: false });
-  check(cmp.status === 200 && cmp.json.runs.length === 5, 'POST /experiments/compare runs all 5 algorithms deterministically');
+  check(cmp.status === 200 && cmp.json.runs.length === 6, 'POST /experiments/compare runs all 6 algorithms deterministically');
 
   const del = await req('DELETE', `/api/v1/experiments/${expId}`);
   check(del.status === 200 && del.json.deletedExperimentId === expId, 'DELETE /experiments/:id removes experiment');
+
+  // ---- 11-Domain Extended Checks (CPU Hyp / Memory / Paging / Migration / Storage / Network / Security) ----
+  check((await req('POST', '/api/v1/cpu/hypervisor', { hypervisorType: 'type1', mode: 'hardware_assisted', instruction: 'CPUID' })).status === 200, 'POST /cpu/hypervisor sets Type-1 + VT-x');
+  check((await req('POST', '/api/v1/vms/1/snapshot', { label: 'e2e-snap' })).status === 201, 'POST /vms/1/snapshot captures VM snapshot');
+  check((await req('POST', '/api/v1/memory/experiment', { experimentId: 'huge_pages_vs_4kb', saveToDb: false })).status === 200, 'POST /memory/experiment huge_pages_vs_4kb');
+  const pgCmp = await req('POST', '/api/v1/paging/compare', { vmId: 1, sequence: [1, 2, 3, 4, 1, 2, 5] });
+  check(pgCmp.status === 200 && pgCmp.json.report.runs.length === 4, 'POST /paging/compare benchmarks 4 replacement policies');
+  check((await req('POST', '/api/v1/paging/ksm')).status === 200, 'POST /paging/ksm deduplicates frames');
+
+  check((await req('POST', '/api/v1/hosts', { name: 'host-b', ramMiB: 16384 })).status === 201, 'POST /hosts adds host-b');
+  const stIo = await req('POST', '/api/v1/storage/io', { diskId: 1, write: true, sizeKiB: 16, batchOps: 4 });
+  check(stIo.status === 200 && stIo.json.ioRecord.ioPath === 'VIRTIO_VRING_DMA', 'POST /storage/io dispatches Virtio DMA');
+  const netPkt = await req('POST', '/api/v1/network/packets', { sourceNicId: 1, destNicId: 3, packetBytes: 1500 });
+  check(netPkt.status === 200 && netPkt.json.packet.dropReason === 'VLAN_ISOLATION_MISMATCH', 'POST /network/packets enforces VLAN isolation');
+
+  const rec = await req('GET', '/api/v1/migration/recommend?vmId=1');
+  check(rec.status === 200 && rec.json.candidates.length === 1 && rec.json.candidates[0].eligible, 'GET /migration/recommend scores host-b');
+  const mig = await req('POST', '/api/v1/migration/start', { vmId: 1, sourceHostId: 1, destHostId: 2, mode: 'POST_COPY', runToCompletion: true });
+  check(mig.status === 200 && mig.json.session.state === 'COMPLETED', 'POST /migration/start POST_COPY completes & syncs boundaries');
+  const secDeny = await req('POST', '/api/v1/security/access', { sourceVmId: 1, targetVmId: 2, resourceType: 'STORAGE_ACCESS', requestedValue: 1, operation: 'RAW_READ' });
+  check(secDeny.status === 200 && secDeny.json.result.allowed === false, 'POST /security/access denies cross-VM STORAGE_ACCESS');
 
   ws.close();
 } catch (err) {
   console.error(err);
   failures++;
 } finally {
-  server.kill();
+  if (server) server.kill();
 }
 
 console.log(failures === 0 ? `\nE2E SMOKE: ALL ${passed} CHECKS PASSED` : `\nE2E SMOKE: ${failures} FAILURE(S)`);

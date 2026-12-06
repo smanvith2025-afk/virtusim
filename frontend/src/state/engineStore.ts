@@ -80,6 +80,7 @@ export const engineStore = {
 
 let autoTimer: ReturnType<typeof setInterval> | null = null;
 let stepInFlight = false;
+let seqResetPending = false;
 
 function currentRunState(s: Snapshot | null): string {
   return s?.run?.state ?? s?.run?.mode ?? 'stopped';
@@ -124,9 +125,11 @@ function syncAutoStepLoop() {
 
 function acceptSnapshot(s: Snapshot) {
   const prev = state.snapshot;
-  // Never regress: ignore a snapshot older than the one we hold in the same epoch.
-  if (prev && prev.epoch === s.epoch && prev.lastSeq > s.lastSeq) return;
-  const epochChanged = !prev || prev.epoch !== s.epoch;
+  // Never regress within an epoch — except immediately after a WebSocket reconnect (server may have restarted).
+  if (!seqResetPending && prev && prev.epoch === s.epoch && prev.lastSeq > s.lastSeq) return;
+  const rebasedEpoch = prev ? (prev.epoch === s.epoch && prev.lastSeq > s.lastSeq) : false;
+  seqResetPending = false;
+  const epochChanged = !prev || prev.epoch !== s.epoch || rebasedEpoch;
   const simStateChanged = currentRunState(prev) !== currentRunState(s);
   set({
     snapshot: s,
@@ -139,6 +142,9 @@ function acceptSnapshot(s: Snapshot) {
 }
 
 const link = new EngineLink({
+  onResetSeqGuard: () => {
+    seqResetPending = true;
+  },
   onStatus: (linkStatus, linkDetail) => {
     set({ link: linkStatus, linkDetail });
     syncAutoStepLoop();
@@ -162,6 +168,33 @@ export function startEngineLink() {
   if (started) return;
   started = true;
   link.start();
+}
+
+export function stopEngineLink() {
+  started = false;
+  link.stop();
+  if (autoTimer) {
+    clearInterval(autoTimer);
+    autoTimer = null;
+  }
+}
+
+export function resetEngineStoreState() {
+  seqResetPending = true;
+  set({
+    link: 'connecting',
+    snapshot: null,
+    events: [],
+    lastError: null,
+    selectedCoreId: null,
+    busy: false,
+  });
+}
+
+export function reconnectEngineLink() {
+  stopEngineLink();
+  resetEngineStoreState();
+  startEngineLink();
 }
 
 export function useEngine<T>(selector: (s: EngineStoreState) => T): T {

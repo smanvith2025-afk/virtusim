@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include "api/ApiController.hpp"
+#include "simulation/Capabilities.hpp"
 
 using namespace virtusim;
 using nlohmann::json;
@@ -22,7 +23,7 @@ TEST_F(ApiFixture, HealthDeclaresSimulationAndModules) {
     auto r = api.health();
     EXPECT_EQ(r.status, 200);
     EXPECT_TRUE(r.body["simulated"].get<bool>());
-    EXPECT_EQ(r.body["modules"].size(), 18u);
+    EXPECT_EQ(r.body["modules"].size(), kModules.size());
     for (const auto& m : r.body["modules"]) {
         EXPECT_EQ(m["status"], "implemented") << m["name"];
     }

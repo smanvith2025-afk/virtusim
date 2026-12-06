@@ -162,6 +162,19 @@ std::uint32_t TLB::flush(std::optional<Id> vmId) {
     return flushed;
 }
 
+std::uint32_t TLB::invalidatePage(Id vmId, std::uint64_t vpn) {
+    std::uint32_t invalidated = 0;
+    for (TLBEntry& e : entries_) {
+        if (e.valid && e.vmId == vmId && e.vpn == vpn) {
+            e.valid = false;
+            e.lruOrder = 0;
+            e.hitCount = 0;
+            ++invalidated;
+        }
+    }
+    return invalidated;
+}
+
 // ---------------------------------------------------------------------------
 // MemoryManager Implementation
 // ---------------------------------------------------------------------------
@@ -171,6 +184,7 @@ MemoryManager::MemoryManager(MemoryConfig cfg) : tlb_(cfg.tlbCapacity) {
 }
 
 void MemoryManager::reset(MemoryConfig cfg) {
+    if (cfg.pageSizeBytes == 2097152) cfg.hugePagesEnabled = true;
     validateMemoryConfig(cfg);
     config_ = cfg;
     offsetBits_ = computeOffsetBits(config_.pageSizeBytes);
@@ -186,10 +200,13 @@ void MemoryManager::reset(MemoryConfig cfg) {
 }
 
 void MemoryManager::configure(const MemoryConfig& cfg, Tick nowTick) {
-    validateMemoryConfig(cfg);
+    MemoryConfig normalized = cfg;
+    if (normalized.pageSizeBytes == 2097152) normalized.hugePagesEnabled = true;
+    validateMemoryConfig(normalized);
     const bool capacityOrPageChanged =
-        (cfg.tlbCapacity != config_.tlbCapacity) || (cfg.pageSizeBytes != config_.pageSizeBytes);
-    config_ = cfg;
+        (normalized.tlbCapacity != config_.tlbCapacity) || (normalized.pageSizeBytes != config_.pageSizeBytes) ||
+        (normalized.hugePagesEnabled != config_.hugePagesEnabled);
+    config_ = normalized;
     offsetBits_ = computeOffsetBits(config_.pageSizeBytes);
     if (capacityOrPageChanged) {
         tlb_.setCapacity(config_.tlbCapacity);
@@ -197,7 +214,8 @@ void MemoryManager::configure(const MemoryConfig& cfg, Tick nowTick) {
     emit(EventType::MemoryConfigured, std::nullopt, config_.tlbCapacity,
          "memory configured: " + std::to_string(config_.addressBits) + "-bit, page=" +
              std::to_string(config_.pageSizeBytes) + "B, levels=" + std::to_string(config_.pageTableLevels) +
-             ", TLB=" + std::to_string(config_.tlbCapacity) + " slots",
+             ", TLB=" + std::to_string(config_.tlbCapacity) + " slots" +
+             (config_.hugePagesEnabled ? " (2 MiB Huge Pages)" : ""),
          nowTick);
 }
 
@@ -283,6 +301,9 @@ void MemoryManager::mapPage(Id vmId, std::uint64_t vpn, std::uint64_t gpfn, std:
         std::sort(pt.eptEntries.begin(), pt.eptEntries.end(),
                   [](const EptEntry& a, const EptEntry& b) { return a.gpfn < b.gpfn; });
     }
+
+    // Invalidate any stale TLB entry for (vmId, vpn) when guest/EPT mappings or permissions change.
+    tlb_.invalidatePage(vmId, vpn);
 }
 
 std::vector<std::uint64_t> MemoryManager::decomposeVpnLevels(std::uint64_t vpn) const {
@@ -334,6 +355,9 @@ TranslationResult MemoryManager::translate(Id vmId, std::uint64_t gva, MemoryAcc
         res.tlbHit = true;
         res.tlbSlot = hit->slotIndex;
         ++metrics_.tlbHits;
+        if (config_.hugePagesEnabled || config_.pageSizeBytes == 2097152) {
+            ++metrics_.hugePageHits;
+        }
 
         TranslationWalkStep s1;
         s1.stepIndex = stepIdx++;
@@ -347,22 +371,44 @@ TranslationResult MemoryManager::translate(Id vmId, std::uint64_t gva, MemoryAcc
         res.walkSteps.push_back(s1);
         res.latencyNs += config_.tlbHitLatencyNs;
 
-        // Check cached permissions
+        // Check cached permissions (distinguish guest #PF vs second-level EPT violation)
         if (!hit->permissions.allows(accessType)) {
+            const PageTable& ptRef = ensurePageTable(vmId);
+            auto gEntry = std::find_if(ptRef.guestEntries.begin(), ptRef.guestEntries.end(),
+                                       [vpn](const PageTableEntry& pe) { return pe.vpn == vpn; });
+            auto eEntry = std::find_if(ptRef.eptEntries.begin(), ptRef.eptEntries.end(),
+                                       [&](const EptEntry& ee) { return ee.gpfn == hit->gpfn; });
+            const bool guestAllows = (gEntry != ptRef.guestEntries.end() && gEntry->valid &&
+                                      gEntry->permissions.allows(accessType));
+            const bool eptDenies = (eEntry == ptRef.eptEntries.end() || !eEntry->valid ||
+                                    !eEntry->permissions.allows(accessType));
+
             res.pageFault = true;
             res.permissionFault = true;
-            res.faultReason = "GUEST_PERMISSION_DENIED (" + std::string(toString(accessType)) + " on " +
-                              hit->permissions.str() + " page)";
+            res.gpfn = hit->gpfn;
+            res.gpa = (hit->gpfn << offsetBits_) | offset;
             res.latencyNs += config_.pageFaultPenaltyNs;
             ++metrics_.pageFaults;
             ++metrics_.permissionFaults;
 
             TranslationWalkStep pfStep;
             pfStep.stepIndex = stepIdx++;
-            pfStep.stage = "PERMISSION_FAULT";
+            if (guestAllows && eptDenies) {
+                res.eptViolation = true;
+                ++metrics_.eptViolations;
+                res.faultReason = "EPT_PERMISSION_DENIED (" + std::string(toString(accessType)) + " on EPT " +
+                                  (eEntry != ptRef.eptEntries.end() ? eEntry->permissions.str() : std::string("---")) +
+                                  " frame)";
+                pfStep.stage = "EPT_PERMISSION_FAULT";
+                pfStep.resolvedFrame = eEntry != ptRef.eptEntries.end() ? eEntry->hpfn : 0;
+            } else {
+                res.faultReason = "GUEST_PERMISSION_DENIED (" + std::string(toString(accessType)) + " on " +
+                                  hit->permissions.str() + " page)";
+                pfStep.stage = "PERMISSION_FAULT";
+                pfStep.resolvedFrame = hit->gpfn;
+            }
             pfStep.description = res.faultReason;
             pfStep.indexValue = vpn;
-            pfStep.resolvedFrame = hit->gpfn;
             pfStep.success = false;
             pfStep.latencyNs = config_.pageFaultPenaltyNs;
             res.walkSteps.push_back(pfStep);
@@ -429,8 +475,11 @@ TranslationResult MemoryManager::translate(Id vmId, std::uint64_t gva, MemoryAcc
 
     PageTable& pt = ensurePageTable(vmId);
 
-    // Traverse upper guest page table levels (L{N}..L2)
-    for (std::uint32_t lvl = 0; lvl + 1 < config_.pageTableLevels; ++lvl) {
+    // Traverse upper guest page table levels (L{N}..L2; skips one level when 2 MiB huge-page leaf is active)
+    const std::uint32_t upperWalkLevels =
+        (config_.hugePagesEnabled && config_.pageTableLevels >= 2) ? (config_.pageTableLevels - 2)
+                                                                   : (config_.pageTableLevels - 1);
+    for (std::uint32_t lvl = 0; lvl < upperWalkLevels; ++lvl) {
         const std::uint32_t levelNum = config_.pageTableLevels - lvl;
         TranslationWalkStep ws;
         ws.stepIndex = stepIdx++;
@@ -686,6 +735,19 @@ std::uint32_t MemoryManager::flushTlb(std::optional<Id> vmId, Tick nowTick) {
     return count;
 }
 
+std::uint32_t MemoryManager::shootdownTlb(Id vmId, std::optional<std::uint64_t> vpn, const std::string& reason,
+                                          Tick nowTick) {
+    const std::uint32_t count = vpn.has_value() ? tlb_.invalidatePage(vmId, *vpn) : tlb_.flush(vmId);
+    ++metrics_.tlbShootdowns;
+    if (count > 0) ++metrics_.tlbFlushes;
+    emit(EventType::TlbFlushed, vmId, count,
+         "TLB shootdown VM " + std::to_string(vmId) +
+             (vpn ? (" VPN " + toHex(*vpn, 5)) : " (all pages)") + ": " + reason + " (" +
+             std::to_string(count) + " entries invalidated)",
+         nowTick);
+    return count;
+}
+
 void MemoryManager::recomputeRatios() noexcept {
     if (metrics_.totalAccesses == 0) {
         metrics_.tlbHitRatio = 0.0;
@@ -864,10 +926,64 @@ MemoryExperimentReport MemoryManager::runExperiment(const std::string& experimen
             translate(1, addr, MemoryAccessType::Read, nowTick);
         }
         rep.summary = "Evaluated identical 16-access working-set trace (6 unique VPNs) across TLB capacities 2, 4, 8, and 16. When TLB capacity >= working-set size (8 and 16 slots), thrashing disappears and hit ratio reaches 62.5% (zero capacity evictions).";
+    } else if (experimentId == "huge_pages_vs_4kb") {
+        rep.title = "Experiment 8: Standard 4 KiB Pages vs. 2 MiB Huge Pages (TLB Reach)";
+        // Working set spanning 8 consecutive 4 KiB pages (VPN 1..8) repeated twice, exceeding a 4-slot TLB in 4 KiB mode
+        // but collapsing into 1 huge-page entry (VPN 0x00001 -> offset inside 2 MiB page 0 when shifted!) -> note 0x00001000..0x00008000 all sit in 2 MiB huge page VPN 0 (read/exec code or data).
+        // Let's use 0x00201000..0x00208000 (starts at 2 MiB boundary = 2 MiB VPN 1, which is RW data in 4 KiB if we map 4 KiB pages 0x201..0x208!).
+        const std::vector<std::uint64_t> stream = {
+            0x00201000ULL, 0x00202000ULL, 0x00203000ULL, 0x00204000ULL,
+            0x00205000ULL, 0x00206000ULL, 0x00207000ULL, 0x00208000ULL,
+            0x00201100ULL, 0x00202100ULL, 0x00203100ULL, 0x00204100ULL,
+            0x00205100ULL, 0x00206100ULL, 0x00207100ULL, 0x00208100ULL,
+        };
+        // Phase A: 4 KiB baseline
+        MemoryConfig cfg4k = config_;
+        cfg4k.addressBits = 32;
+        cfg4k.pageSizeBytes = 4096;
+        cfg4k.pageTableLevels = 4;
+        cfg4k.tlbCapacity = 4;
+        cfg4k.hugePagesEnabled = false;
+        reset(cfg4k);
+        for (std::uint64_t vpn = 0x201; vpn <= 0x208; ++vpn) {
+            mapPage(1, vpn, vpn + 0x100, vpn + 0x1000, true, true, {true, true, false}, {true, true, true}, nowTick);
+        }
+        for (std::uint64_t addr : stream) {
+            translate(1, addr, MemoryAccessType::Read, nowTick);
+        }
+        TlbCapacityComparisonPoint pt4k;
+        pt4k.tlbCapacity = 4;
+        pt4k.accesses = metrics_.totalAccesses;
+        pt4k.hits = metrics_.tlbHits;
+        pt4k.misses = metrics_.tlbMisses;
+        pt4k.hitRatio = metrics_.tlbHitRatio;
+        pt4k.avgLatencyNs = metrics_.averageLatencyNs;
+        rep.capacityComparison.push_back(pt4k);
+
+        // Phase B: 2 MiB Huge Pages
+        MemoryConfig cfg2m = cfg4k;
+        cfg2m.pageSizeBytes = 2097152;
+        cfg2m.hugePagesEnabled = true;
+        reset(cfg2m);
+        mapPage(1, 1, 0x40, 0x2000, true, true, {true, true, false}, {true, true, true}, nowTick);
+        for (std::uint64_t addr : stream) {
+            rep.trace.push_back(translate(1, addr, MemoryAccessType::Read, nowTick));
+        }
+        TlbCapacityComparisonPoint pt2m;
+        pt2m.tlbCapacity = 4;
+        pt2m.accesses = metrics_.totalAccesses;
+        pt2m.hits = metrics_.tlbHits;
+        pt2m.misses = metrics_.tlbMisses;
+        pt2m.hitRatio = metrics_.tlbHitRatio;
+        pt2m.avgLatencyNs = metrics_.averageLatencyNs;
+        rep.capacityComparison.push_back(pt2m);
+
+        rep.summary = "Compared 4 KiB pages (" + std::to_string(pt4k.hits) + "/16 TLB hits) vs. 2 MiB huge pages (" +
+                      std::to_string(pt2m.hits) + "/16 TLB hits) on the same 32 KiB stream under a 4-slot TLB.";
     } else {
         throw SimError(ErrorCode::InvalidArgument,
                        "unknown memory experiment '" + experimentId +
-                           "'; expected basic_translation, tlb_hit_vs_miss, lru_replacement, page_table_traversal, page_fault_invalid, access_patterns, or tlb_capacity_comparison");
+                           "'; expected basic_translation, tlb_hit_vs_miss, lru_replacement, page_table_traversal, page_fault_invalid, access_patterns, tlb_capacity_comparison, or huge_pages_vs_4kb");
     }
 
     rep.configUsed = config_;

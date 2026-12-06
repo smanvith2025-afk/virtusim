@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
-import { FastForward, Pause, Play, RotateCcw, Sparkles, StepForward } from 'lucide-react';
+import { FastForward, Menu, Moon, Pause, Play, RotateCcw, Sparkles, StepForward, Sun } from 'lucide-react';
 import { api } from '../../api/rest';
-import { useLocation } from '../../app/router';
+import { navigate, useLocation } from '../../app/router';
+import { authStore, useAuth } from '../../state/authStore';
 import { engineStore, useEngine } from '../../state/engineStore';
 import { fmtMs } from '../../lib/format';
 import { STATE_COLOR } from '../../theme/stateColors';
+import { toggleThemeMode, useThemeMode } from '../../theme/themeMode';
 import { LabTransitionModal } from '../sequence/LabTransitionModal';
 import { getLabTransitionByPath } from '../sequence/labTransitions';
 
@@ -16,13 +18,15 @@ const LINK_COLOR = {
   offline: STATE_COLOR.error,
 };
 
-export function StatusBar() {
+export function StatusBar({ onOpenMobileNav }: { onOpenMobileNav?: () => void }) {
   const { pathname } = useLocation();
+  const themeMode = useThemeMode();
   const [replayLabIntro, setReplayLabIntro] = useState(false);
   const activeLabConfig = getLabTransitionByPath(pathname);
   const link = useEngine((s) => s.link);
   const linkDetail = useEngine((s) => s.linkDetail);
   const snap = useEngine((s) => s.snapshot);
+  const authUser = useAuth((s) => s.user);
   const busy = useEngine((s) => s.busy);
   const dash = '—';
   const runState = snap ? (snap.run.state ?? snap.run.mode) : dash;
@@ -38,11 +42,23 @@ export function StatusBar() {
 
   return (
     <header className="statusbar">
+      {onOpenMobileNav && (
+        <button
+          type="button"
+          className="mobile-menu-btn"
+          onClick={onOpenMobileNav}
+          aria-label="Open navigation menu"
+          title="Open Navigation Menu"
+        >
+          <Menu size={16} />
+        </button>
+      )}
+
       <span
         className="badge-sim"
         title="Pure deterministic software simulation. No real hardware or hypervisor extensions (VT-x / AMD-V / KVM) are invoked."
       >
-        SIMULATED // C++17 ENGINE
+        SIMULATED · C++17
       </span>
 
       <div className="sb-cell" title={linkDetail}>
@@ -62,8 +78,8 @@ export function StatusBar() {
       </div>
 
       <div className="sb-cell">
-        <span className="k">Logical Tick</span>
-        <span className="v" style={{ color: 'var(--cyan)' }}>
+        <span className="k">Tick</span>
+        <span className="v" style={{ color: 'var(--brand)' }}>
           {snap ? `t${snap.clock.tick.toLocaleString('en-US')}` : dash}
         </span>
       </div>
@@ -80,7 +96,7 @@ export function StatusBar() {
 
       <div className="sb-cell">
         <span className="k">Scheduler</span>
-        <span className="v" style={{ color: '#c4b5fd' }}>
+        <span className="v" style={{ color: 'var(--brand)' }}>
           {snap
             ? `${snap.config.scheduler}${snap.config.scheduler === 'RoundRobin' ? ` (q=${q})` : ''}`
             : dash}
@@ -94,8 +110,9 @@ export function StatusBar() {
 
       <div className="sb-spacer" />
 
-      <div className="sb-actions" aria-label="Quick simulation transport">
+      <div className="sb-actions" aria-label="Simulation transport and display">
         <button
+          type="button"
           className="btn-xs primary"
           disabled={disabled}
           onClick={() => engineStore.exec(() => api.step(1))}
@@ -104,6 +121,7 @@ export function StatusBar() {
           <StepForward size={11} /> +1t
         </button>
         <button
+          type="button"
           className="btn-xs"
           disabled={disabled}
           onClick={() => engineStore.exec(() => api.step(10))}
@@ -113,6 +131,7 @@ export function StatusBar() {
         </button>
         {!isRunning ? (
           <button
+            type="button"
             className="btn-xs primary"
             disabled={disabled}
             onClick={() => engineStore.exec(() => api.simulationControl(runState === 'paused' ? 'resume' : 'start'))}
@@ -122,6 +141,7 @@ export function StatusBar() {
           </button>
         ) : (
           <button
+            type="button"
             className="btn-xs"
             disabled={disabled}
             onClick={() => engineStore.exec(() => api.simulationControl('pause'))}
@@ -131,10 +151,11 @@ export function StatusBar() {
           </button>
         )}
         <button
+          type="button"
           className="btn-xs"
           disabled={disabled}
           onClick={() => engineStore.exec(() => api.loadPreset('default-lab', snap?.config.seed))}
-          title="Load Dual-Host 5-VM Contention Laboratory Preset"
+          title="Load Dual-Host Contention Laboratory Preset"
         >
           <Sparkles size={11} /> Load Lab
         </button>
@@ -146,6 +167,43 @@ export function StatusBar() {
         >
           <RotateCcw size={11} /> Lab Intro
         </button>
+        <button
+          type="button"
+          className="btn-xs"
+          onClick={toggleThemeMode}
+          aria-label={`Switch to ${themeMode === 'light' ? 'dark' : 'light'} theme`}
+          title={`Switch to ${themeMode === 'light' ? 'Charcoal Dark' : 'Warm Off-White Light'} Theme`}
+        >
+          {themeMode === 'light' ? <Moon size={12} /> : <Sun size={12} />}
+          <span>{themeMode === 'light' ? 'Dark' : 'Light'}</span>
+        </button>
+
+        {authUser ? (
+          <>
+            <button
+              type="button"
+              className="btn-xs"
+              onClick={() => navigate(authUser.role === 'SUPER_ADMIN' ? '/admin' : '/dashboard')}
+              title={`${authUser.email} (${authUser.role})`}
+            >
+              <span>{authUser.fullName}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-xs"
+              onClick={async () => {
+                await authStore.logout();
+                navigate('/login');
+              }}
+            >
+              <span>Sign Out</span>
+            </button>
+          </>
+        ) : (
+          <button type="button" className="btn-xs" onClick={() => navigate('/login')}>
+            <span>Sign In</span>
+          </button>
+        )}
       </div>
 
       <AnimatePresence>
@@ -159,7 +217,7 @@ export function StatusBar() {
       </AnimatePresence>
 
       <div className="sb-cell" title="FNV-1a 64-bit state digest. Identical seed + command stream guarantees an identical digest.">
-        <span className="k">Digest · Seq #{snap?.lastSeq ?? 0}</span>
+        <span className="k">Digest · #{snap?.lastSeq ?? 0}</span>
         <span className="v">{snap ? snap.digest : dash}</span>
       </div>
     </header>

@@ -116,6 +116,9 @@ public:
     /// Flush all entries or only entries belonging to a specific VM.
     std::uint32_t flush(std::optional<Id> vmId = std::nullopt);
 
+    /// Invalidate a single (vmId, vpn) entry for TLB shootdown.
+    std::uint32_t invalidatePage(Id vmId, std::uint64_t vpn);
+
 private:
     std::uint32_t capacity_ = 8;
     std::vector<TLBEntry> entries_;
@@ -167,6 +170,7 @@ struct MemoryConfig {
     std::uint64_t pageWalkLevelLatencyNs = 18; // Simulated latency per guest + EPT level walk
     std::uint64_t pageFaultPenaltyNs = 250; // Simulated trap/fault handling latency
     bool autoAllocateOnFault = false;       // Optional demand-paging mode
+    bool hugePagesEnabled = false;          // 2 MiB leaf optimization (skips L1 leaf table)
 };
 
 struct MemoryMetrics {
@@ -181,6 +185,8 @@ struct MemoryMetrics {
     std::uint64_t eptViolations = 0;
     std::uint64_t tlbEvictions = 0;
     std::uint64_t tlbFlushes = 0;
+    std::uint64_t tlbShootdowns = 0;
+    std::uint64_t hugePageHits = 0;
     std::uint64_t totalLatencyNs = 0;
     double averageLatencyNs = 0.0;
 };
@@ -236,6 +242,9 @@ public:
 
     /// Flush TLB entries (all VMs or a specific VM).
     std::uint32_t flushTlb(std::optional<Id> vmId, Tick nowTick);
+
+    /// Selective TLB shootdown (single page or full VM) with explicit reason tracking.
+    std::uint32_t shootdownTlb(Id vmId, std::optional<std::uint64_t> vpn, const std::string& reason, Tick nowTick);
 
     /// Seed default educational mappings for VM 1 and VM 2.
     void seedDefaultMappings(Tick nowTick = 0);

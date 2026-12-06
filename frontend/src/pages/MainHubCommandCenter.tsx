@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame } from '@react-three/fiber';
 import { Line, OrbitControls } from '@react-three/drei';
 import { motion } from 'framer-motion';
@@ -11,16 +11,20 @@ import {
   Boxes,
   Cpu,
   Layers,
+  Menu,
+  Moon,
   Play,
   Server,
   ShieldCheck,
   Sparkles,
+  Sun,
   User,
 } from 'lucide-react';
 import { navigate } from '../app/router';
 import { HubSidebar } from '../components/chrome/HubSidebar';
 import { ADAPTIVE_DPR, BoxEdge } from '../components/three/threeUtils';
 import { useEngine } from '../state/engineStore';
+import { toggleThemeMode, useThemeMode } from '../theme/themeMode';
 
 const RACK_INDICES = [0, 1, 2, 3];
 const BLADE_INDICES = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -49,9 +53,9 @@ function ControlRoomRackBank({ side }: { side: 'left' | 'right' }) {
       {/* Rack bank floor plinth */}
       <mesh position={[0, 0.04, 0]}>
         <boxGeometry args={[0.92, 0.08, 4.55]} />
-        <meshStandardMaterial color="#070d19" metalness={0.7} roughness={0.3} />
+        <meshStandardMaterial color="#121622" metalness={0.68} roughness={0.34} />
       </mesh>
-      <BoxEdge args={[0.93, 0.085, 4.56]} color="#1e3a5f" position={[0, 0.04, 0]} />
+      <BoxEdge args={[0.93, 0.085, 4.56]} color="#3b4d6b" position={[0, 0.04, 0]} />
 
       {RACK_INDICES.map((rIdx) => {
         const z = (rIdx - 1.5) * 1.1;
@@ -60,32 +64,32 @@ function ControlRoomRackBank({ side }: { side: 'left' | 'right' }) {
             {/* Outer cabinet housing */}
             <mesh>
               <boxGeometry args={[0.82, 2.72, 1.02]} />
-              <meshStandardMaterial color="#080f1d" metalness={0.65} roughness={0.36} />
+              <meshStandardMaterial color="#141824" metalness={0.62} roughness={0.38} />
             </mesh>
-            <BoxEdge args={[0.83, 2.73, 1.03]} color="#1d3557" />
+            <BoxEdge args={[0.83, 2.73, 1.03]} color="#2f3f59" />
 
             {/* Recessed dark interior bay */}
             <mesh position={[-s * 0.05, 0, 0]}>
               <boxGeometry args={[0.74, 2.54, 0.9]} />
-              <meshStandardMaterial color="#040811" metalness={0.4} roughness={0.65} />
+              <meshStandardMaterial color="#0b0e16" metalness={0.4} roughness={0.65} />
             </mesh>
 
             {/* Front left & right vertical structural rack pillars */}
             <mesh position={[-s * 0.39, 0, -0.46]}>
               <boxGeometry args={[0.05, 2.68, 0.06]} />
-              <meshStandardMaterial color="#102038" metalness={0.7} roughness={0.28} />
+              <meshStandardMaterial color="#1c2538" metalness={0.7} roughness={0.28} />
             </mesh>
             <mesh position={[-s * 0.39, 0, 0.46]}>
               <boxGeometry args={[0.05, 2.68, 0.06]} />
-              <meshStandardMaterial color="#102038" metalness={0.7} roughness={0.28} />
+              <meshStandardMaterial color="#1c2538" metalness={0.7} roughness={0.28} />
             </mesh>
 
-            {/* Vertical cyan/violet power bus accent along rack pillar */}
+            {/* Vertical accent bus along rack pillar */}
             <mesh position={[-s * 0.415, 0, -0.46]}>
               <boxGeometry args={[0.012, 2.48, 0.018]} />
               <meshStandardMaterial
-                color={rIdx % 2 === 0 ? '#38bdf8' : '#8b5cf6'}
-                emissive={rIdx % 2 === 0 ? '#0284c7' : '#6d28d9'}
+                color={rIdx % 2 === 0 ? '#7aa3bf' : '#9b8ec4'}
+                emissive={rIdx % 2 === 0 ? '#4c7d9e' : '#6d5e9e'}
                 emissiveIntensity={0.65}
               />
             </mesh>
@@ -93,44 +97,41 @@ function ControlRoomRackBank({ side }: { side: 'left' | 'right' }) {
             {/* Top rack crown status header */}
             <mesh position={[-s * 0.4, 1.28, 0]}>
               <boxGeometry args={[0.03, 0.07, 0.82]} />
-              <meshStandardMaterial color="#0f243c" metalness={0.6} roughness={0.3} />
+              <meshStandardMaterial color="#1e293d" metalness={0.6} roughness={0.3} />
             </mesh>
             <mesh position={[-s * 0.418, 1.28, 0]}>
               <boxGeometry args={[0.01, 0.022, 0.68]} />
-              <meshStandardMaterial color="#38bdf8" emissive="#38bdf8" emissiveIntensity={0.85} />
+              <meshStandardMaterial color="#8bb0c9" emissive="#6d9aba" emissiveIntensity={0.85} />
             </mesh>
 
             {/* 8 Individual 2U Server Blade Modules */}
             {BLADE_INDICES.map((b) => {
               const by = -1.04 + b * 0.295;
               const idx = rIdx * 8 + b;
-              const isViolet = (b + rIdx) % 4 === 0;
-              const isBlue = (b + rIdx) % 3 === 0;
-              const isAmber = b === 6 && rIdx === 1;
-              const ledColor = isAmber
-                ? '#f59e0b'
-                : isViolet
-                ? '#a78bfa'
-                : isBlue
-                ? '#0ea5e9'
-                : '#38bdf8';
+              const isLavender = (b + rIdx) % 4 === 0;
+              const isSlate = (b + rIdx) % 3 === 0;
+              const isWarm = b === 6 && rIdx === 1;
+              const ledColor = isWarm
+                ? '#cfa57b'
+                : isLavender
+                ? '#aea2d8'
+                : isSlate
+                ? '#7aa3bf'
+                : '#8bb0c9';
 
               return (
                 <group key={b} position={[-s * 0.06, by, 0]}>
-                  {/* 3D Server Module Chassis */}
                   <mesh>
                     <boxGeometry args={[0.68, 0.22, 0.84]} />
-                    <meshStandardMaterial color="#0c1628" metalness={0.62} roughness={0.34} />
+                    <meshStandardMaterial color="#161c2c" metalness={0.62} roughness={0.34} />
                   </mesh>
-                  <BoxEdge args={[0.685, 0.224, 0.844]} color="#162a45" />
+                  <BoxEdge args={[0.685, 0.224, 0.844]} color="#25334a" />
 
-                  {/* Brushed metallic front bezel plate */}
                   <mesh position={[-s * 0.345, 0, 0]}>
                     <boxGeometry args={[0.022, 0.18, 0.78]} />
-                    <meshStandardMaterial color="#112036" metalness={0.72} roughness={0.28} />
+                    <meshStandardMaterial color="#1c273b" metalness={0.72} roughness={0.28} />
                   </mesh>
 
-                  {/* Primary Horizontal Illumination Strip */}
                   <mesh position={[-s * 0.358, 0.03, -0.05]}>
                     <boxGeometry args={[0.012, 0.028, 0.52]} />
                     <meshStandardMaterial
@@ -143,27 +144,25 @@ function ControlRoomRackBank({ side }: { side: 'left' | 'right' }) {
                     />
                   </mesh>
 
-                  {/* Secondary Drive Bay Sub-Strip */}
                   <mesh position={[-s * 0.356, -0.04, -0.08]}>
                     <boxGeometry args={[0.01, 0.016, 0.44]} />
                     <meshStandardMaterial
-                      color="#1e3a5f"
-                      emissive="#0284c7"
+                      color="#2f3f59"
+                      emissive="#4c7d9e"
                       emissiveIntensity={0.35}
                     />
                   </mesh>
 
-                  {/* Discrete Status Indicator LEDs (Power + Network Activity) */}
                   <mesh position={[-s * 0.36, 0.03, 0.29]}>
                     <boxGeometry args={[0.014, 0.032, 0.032]} />
-                    <meshStandardMaterial color="#38bdf8" emissive="#38bdf8" emissiveIntensity={1.1} />
+                    <meshStandardMaterial color="#8bb0c9" emissive="#8bb0c9" emissiveIntensity={1.0} />
                   </mesh>
                   <mesh position={[-s * 0.36, -0.03, 0.29]}>
                     <boxGeometry args={[0.014, 0.026, 0.026]} />
                     <meshStandardMaterial
-                      color={isViolet ? '#a78bfa' : '#34d399'}
-                      emissive={isViolet ? '#a78bfa' : '#34d399'}
-                      emissiveIntensity={0.95}
+                      color={isLavender ? '#aea2d8' : '#73ad98'}
+                      emissive={isLavender ? '#aea2d8' : '#73ad98'}
+                      emissiveIntensity={0.9}
                     />
                   </mesh>
                 </group>
@@ -187,12 +186,10 @@ function HolographicControlRoomScene() {
   const orbitalRingRef = useRef<THREE.Group>(null);
   const particleCloudRef = useRef<THREE.Points>(null);
 
-  // Clean interconnected triangular geodesic geometries + vertex cloud
   const { outerIcoGeo, innerIcoGeo, vertexPointsGeo, orbitalParticlesGeo } = useMemo(() => {
     const outerIco = new THREE.IcosahedronGeometry(1.66, 3);
     const innerIco = new THREE.IcosahedronGeometry(1.38, 2);
 
-    // Extract unique vertices from an icosahedron (detail 2) for glowing surface nodes
     const nodeSource = new THREE.IcosahedronGeometry(1.67, 2);
     const posAttr = nodeSource.getAttribute('position');
     const uniqueMap = new Map<string, [number, number, number]>();
@@ -217,7 +214,6 @@ function HolographicControlRoomScene() {
     const vGeo = new THREE.BufferGeometry();
     vGeo.setAttribute('position', new THREE.BufferAttribute(nodePositions, 3));
 
-    // Deterministic orbital particle shell around the globe
     const particleCount = 96;
     const pPositions = new Float32Array(particleCount * 3);
     for (let i = 0; i < particleCount; i++) {
@@ -268,33 +264,33 @@ function HolographicControlRoomScene() {
 
   return (
     <group>
-      {/* Dark metallic control-room floor with subtle reflectivity */}
+      {/* Charcoal metallic control-room floor */}
       <mesh position={[0, -0.84, 0]} rotation={[-Math.PI / 2, 0, 0]}>
         <planeGeometry args={[18, 14]} />
-        <meshStandardMaterial color="#040811" metalness={0.75} roughness={0.26} />
+        <meshStandardMaterial color="#0d1018" metalness={0.72} roughness={0.28} />
       </mesh>
 
       {/* Dual-density perspective floor grids */}
-      <gridHelper args={[16, 32, '#1d3b66', '#0a1526']} position={[0, -0.825, 0]} />
-      <gridHelper args={[10, 40, '#152c4f', '#081120']} position={[0, -0.82, -0.4]} />
+      <gridHelper args={[16, 32, '#2d374c', '#181d2b']} position={[0, -0.825, 0]} />
+      <gridHelper args={[10, 40, '#252c3f', '#141824']} position={[0, -0.82, -0.4]} />
 
       {/* Central floor glow & concentric telemetry rings directly beneath the globe */}
       <group position={[0, -0.81, -1.65]} rotation={[-Math.PI / 2, 0, 0]}>
         <mesh>
           <circleGeometry args={[2.35, 64]} />
-          <meshBasicMaterial color="#0284c7" transparent opacity={0.14} />
+          <meshBasicMaterial color="#4c7d9e" transparent opacity={0.14} />
         </mesh>
         <mesh>
           <circleGeometry args={[1.35, 64]} />
-          <meshBasicMaterial color="#38bdf8" transparent opacity={0.18} />
+          <meshBasicMaterial color="#7aa3bf" transparent opacity={0.16} />
         </mesh>
         <mesh>
           <ringGeometry args={[1.62, 1.66, 64]} />
-          <meshBasicMaterial color="#38bdf8" transparent opacity={0.5} />
+          <meshBasicMaterial color="#8bb0c9" transparent opacity={0.48} />
         </mesh>
         <mesh>
           <ringGeometry args={[2.18, 2.21, 64]} />
-          <meshBasicMaterial color="#8b5cf6" transparent opacity={0.35} />
+          <meshBasicMaterial color="#a396cf" transparent opacity={0.36} />
         </mesh>
       </group>
 
@@ -304,7 +300,7 @@ function HolographicControlRoomScene() {
           [-0.85, -0.805, 1.4],
           [-1.35, -0.805, -1.65],
         ]}
-        color="#0284c7"
+        color="#648ba8"
         lineWidth={1.3}
       />
       <Line
@@ -312,7 +308,7 @@ function HolographicControlRoomScene() {
           [0.85, -0.805, 1.4],
           [1.35, -0.805, -1.65],
         ]}
-        color="#0284c7"
+        color="#648ba8"
         lineWidth={1.3}
       />
 
@@ -324,18 +320,18 @@ function HolographicControlRoomScene() {
       {[-2.0, -0.7, 0.6, 1.9].map((z, i) => (
         <mesh key={i} position={[0, 2.42, z]}>
           <torusGeometry args={[4.55, 0.028, 8, 56, Math.PI]} />
-          <meshStandardMaterial color="#16243a" metalness={0.65} roughness={0.32} />
+          <meshStandardMaterial color="#252938" metalness={0.62} roughness={0.34} />
         </mesh>
       ))}
 
       {/* Central Multi-Layer Geodesic Wireframe Globe */}
       <group position={[0, 0.68, -1.68]}>
-        {/* Layer 1: Inner dark volumetric core (preserves contrast for central welcome text) */}
+        {/* Layer 1: Inner volumetric core (preserves contrast behind central text) */}
         <mesh>
           <sphereGeometry args={[1.22, 32, 32]} />
           <meshStandardMaterial
-            color="#040d1d"
-            emissive="#0369a1"
+            color="#111521"
+            emissive="#334c66"
             emissiveIntensity={0.22}
             roughness={0.4}
             metalness={0.3}
@@ -344,39 +340,39 @@ function HolographicControlRoomScene() {
           />
         </mesh>
 
-        {/* Layer 2: Inner counter-rotating purple geodesic lattice */}
+        {/* Layer 2: Inner counter-rotating muted-lavender geodesic lattice */}
         <mesh ref={innerLatticeRef} geometry={innerIcoGeo}>
-          <meshBasicMaterial color="#8b5cf6" wireframe transparent opacity={0.22} />
+          <meshBasicMaterial color="#9b8ec4" wireframe transparent opacity={0.26} />
         </mesh>
 
-        {/* Layer 3: Primary rotating cyan interconnected triangular geodesic wireframe + vertex nodes */}
+        {/* Layer 3: Primary rotating silver-steel interconnected triangular geodesic wireframe + vertex nodes */}
         <group ref={outerGlobeRef}>
           <mesh geometry={outerIcoGeo}>
-            <meshBasicMaterial color="#38bdf8" wireframe transparent opacity={0.34} />
+            <meshBasicMaterial color="#8bb0c9" wireframe transparent opacity={0.38} />
           </mesh>
 
           <points geometry={vertexPointsGeo}>
-            <pointsMaterial color="#7dd3fc" size={0.042} transparent opacity={0.85} sizeAttenuation />
+            <pointsMaterial color="#d2dbe6" size={0.042} transparent opacity={0.85} sizeAttenuation />
           </points>
 
           {/* Equatorial precision ring */}
           <mesh rotation={[Math.PI / 2, 0, 0]}>
             <ringGeometry args={[1.76, 1.785, 96]} />
-            <meshBasicMaterial color="#67e8f9" side={THREE.DoubleSide} transparent opacity={0.55} />
+            <meshBasicMaterial color="#a6c2d6" side={THREE.DoubleSide} transparent opacity={0.55} />
           </mesh>
 
-          {/* Inclined secondary purple orbital ring */}
+          {/* Inclined secondary warm-lavender orbital ring */}
           <mesh rotation={[0.52, 0.34, 0]}>
             <ringGeometry args={[1.86, 1.88, 96]} />
-            <meshBasicMaterial color="#a78bfa" side={THREE.DoubleSide} transparent opacity={0.42} />
+            <meshBasicMaterial color="#c4b5e6" side={THREE.DoubleSide} transparent opacity={0.42} />
           </mesh>
         </group>
 
-        {/* Layer 4: Outer restrained orbital ring with satellite markers */}
+        {/* Layer 4: Outer orbital ring with satellite markers */}
         <group ref={orbitalRingRef} rotation={[0.22, -0.18, 0]}>
           <mesh>
             <ringGeometry args={[2.04, 2.065, 96]} />
-            <meshBasicMaterial color="#38bdf8" side={THREE.DoubleSide} transparent opacity={0.36} />
+            <meshBasicMaterial color="#8bb0c9" side={THREE.DoubleSide} transparent opacity={0.36} />
           </mesh>
           {[0, Math.PI / 2, Math.PI, (3 * Math.PI) / 2].map((ang, idx) => (
             <mesh
@@ -384,14 +380,14 @@ function HolographicControlRoomScene() {
               position={[Math.cos(ang) * 2.05, Math.sin(ang) * 2.05, 0]}
             >
               <sphereGeometry args={[0.032, 10, 10]} />
-              <meshBasicMaterial color={idx % 2 === 0 ? '#67e8f9' : '#c4b5fd'} />
+              <meshBasicMaterial color={idx % 2 === 0 ? '#d2dbe6' : '#cfa57b'} />
             </mesh>
           ))}
         </group>
 
-        {/* Layer 5: Subtle orbital particle cloud */}
+        {/* Layer 5: Orbital particle cloud */}
         <points ref={particleCloudRef} geometry={orbitalParticlesGeo}>
-          <pointsMaterial color="#38bdf8" size={0.028} transparent opacity={0.58} sizeAttenuation />
+          <pointsMaterial color="#b4c8d8" size={0.028} transparent opacity={0.55} sizeAttenuation />
         </points>
       </group>
 
@@ -399,15 +395,15 @@ function HolographicControlRoomScene() {
       <group position={[0, -0.56, 1.52]}>
         <mesh position={[0, -0.14, 0]}>
           <boxGeometry args={[3.6, 0.28, 0.78]} />
-          <meshStandardMaterial color="#091222" metalness={0.65} roughness={0.32} />
+          <meshStandardMaterial color="#141826" metalness={0.65} roughness={0.32} />
         </mesh>
-        <BoxEdge args={[3.61, 0.285, 0.79]} color="#1e3a5f" position={[0, -0.14, 0]} />
+        <BoxEdge args={[3.61, 0.285, 0.79]} color="#354663" position={[0, -0.14, 0]} />
         <Line
           points={[
             [-1.78, 0.01, 0.39],
             [1.78, 0.01, 0.39],
           ]}
-          color="#38bdf8"
+          color="#8bb0c9"
           lineWidth={1.8}
         />
       </group>
@@ -419,62 +415,41 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
   const snap = useEngine((s) => s.snapshot);
   const events = useEngine((s) => s.events);
   const link = useEngine((s) => s.link);
+  const themeMode = useThemeMode();
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  // Authoritative backend metrics (with simulated baseline topology when unprovisioned)
-  const hasHosts = Boolean(snap && snap.hosts.length > 0);
-  const hostCount = hasHosts ? snap!.hosts.length : 2;
-  const coreCount = hasHosts
-    ? snap!.hosts.reduce((acc, h) => acc + h.cores.length, 0)
-    : 8;
-  const vmCount = snap && snap.vms.length > 0 ? snap.vms.length : 4;
-  const vcpuCount =
-    snap && snap.vms.length > 0
-      ? snap.vms.reduce((acc, vm) => acc + vm.vcpus.length, 0)
-      : 8;
-  const totalRamMiB = hasHosts
-    ? snap!.hosts.reduce((acc, h) => acc + h.ramMiB, 0)
-    : 32768;
+  // Authoritative backend metrics only — never fabricate unverified telemetry
+  const isOnline = link === 'online' && Boolean(snap);
+  const hostCount = snap?.hosts.length ?? 0;
+  const coreCount = snap ? snap.hosts.reduce((acc, h) => acc + h.cores.length, 0) : 0;
+  const vmCount = snap?.vms.length ?? 0;
+  const vcpuCount = snap ? snap.vms.reduce((acc, vm) => acc + vm.vcpus.length, 0) : 0;
+  const totalRamMiB = snap ? snap.hosts.reduce((acc, h) => acc + h.ramMiB, 0) : 0;
   const utilPct = snap?.metrics?.totalUtilizationPct ?? 0.0;
-  const schedulerName = snap?.config?.scheduler ?? 'RoundRobin';
-  const quantumTicks = snap?.config?.schedulerConfig?.quantumTicks ?? 4;
+  const schedulerName = snap?.config?.scheduler ?? '—';
+  const quantumTicks = snap?.config?.schedulerConfig?.quantumTicks ?? 0;
   const currentTick = snap?.clock?.tick ?? 0;
   const ctxSwitches = snap?.metrics?.totalContextSwitches ?? 0;
 
-  // Build 8-core live activity list for Right Floating Panel
   const liveCores = useMemo(() => {
-    if (snap && snap.hosts.length > 0) {
-      const flat = snap.hosts.flatMap((h) => h.cores).slice(0, 8);
-      if (flat.length > 0) {
-        return flat.map((c, idx) => ({
-          id: c.id,
-          label: `C${idx}`,
-          state: c.state,
-          vcpuId: c.vcpuId,
-          utilPct: Math.round((c.utilization ?? 0) * 100),
-        }));
-      }
-    }
-    return Array.from({ length: 8 }, (_, idx) => ({
-      id: idx + 1,
-      label: `C${idx}`,
-      state: 'idle' as const,
-      vcpuId: null,
-      utilPct: 0,
-    }));
+    if (!snap || snap.hosts.length === 0) return [];
+    return snap.hosts
+      .flatMap((h) => h.cores)
+      .slice(0, 8)
+      .map((c, idx) => ({
+        id: c.id,
+        label: `C${idx}`,
+        state: c.state,
+        vcpuId: c.vcpuId,
+        utilPct: Math.round((c.utilization ?? 0) * 100),
+      }));
   }, [snap]);
 
   const executingCoresCount = liveCores.filter((c) => c.state === 'executing').length;
   const switchingCoresCount = liveCores.filter((c) => c.state === 'switching').length;
-  const runningVcpusCount =
-    snap && snap.vms.length > 0
-      ? snap.vms.flatMap((v) => v.vcpus).filter((vc) => vc.state === 'running').length
-      : 0;
-  const readyVcpusCount =
-    snap && snap.vms.length > 0
-      ? snap.vms.flatMap((v) => v.vcpus).filter((vc) => vc.state === 'ready').length
-      : vcpuCount;
+  const runningVcpusCount = snap ? snap.vms.flatMap((v) => v.vcpus).filter((vc) => vc.state === 'running').length : 0;
+  const readyVcpusCount = snap ? snap.vms.flatMap((v) => v.vcpus).filter((vc) => vc.state === 'ready').length : 0;
 
-  // Recent simulation event feed (newest 3 events from backend, or clear simulated standby log)
   const recentFeed = useMemo(() => {
     if (events.length > 0) {
       return events
@@ -495,43 +470,55 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
     }
     return [
       {
-        key: 'init-1',
+        key: 'standby-1',
         tick: `T${currentTick}`,
-        type: 'HYPERVISOR READY',
-        detail: `${schedulerName} scheduler (${quantumTicks}t quantum) initialized`,
-        tone: 'cyan' as const,
-      },
-      {
-        key: 'init-2',
-        tick: `T${currentTick}`,
-        type: 'TOPOLOGY MAPPED',
-        detail: `${vmCount} VMs (${vcpuCount} vCPUs) mapped across ${coreCount} physical cores`,
-        tone: 'violet' as const,
-      },
-      {
-        key: 'init-3',
-        tick: `T${currentTick}`,
-        type: 'ENGINE STANDBY',
-        detail: `Deterministic C++17 simulation engine ${link.toUpperCase()}`,
-        tone: 'slate' as const,
+        type: isOnline ? 'ENGINE ONLINE' : `ENGINE ${link.toUpperCase()}`,
+        detail: isOnline
+          ? `${schedulerName}${quantumTicks ? ` (${quantumTicks}t)` : ''} · ${hostCount} hosts · ${vmCount} VMs`
+          : 'Waiting for deterministic C++17 simulation engine connection',
+        tone: isOnline ? ('cyan' as const) : ('slate' as const),
       },
     ];
-  }, [events, currentTick, schedulerName, quantumTicks, vmCount, vcpuCount, coreCount, link]);
+  }, [events, currentTick, isOnline, link, schedulerName, quantumTicks, hostCount, vmCount]);
 
   return (
     <div className="hub-layout">
-      <HubSidebar activeId="home" onReplayIntro={onReplayIntro} />
+      <HubSidebar
+        activeId="home"
+        onReplayIntro={onReplayIntro}
+        mobileOpen={mobileNavOpen}
+        onCloseMobile={() => setMobileNavOpen(false)}
+      />
 
       <div className="hub-main-stage">
         <header className="hub-topbar">
-          <div className="hub-sim-pill">
-            <span className="hub-sim-pill-dot" />
-            <span>SIMULATED VIRTUALIZATION ENVIRONMENT</span>
-            <span className="hub-sim-pill-sep">·</span>
-            <span className="mono">SEED #{snap?.config?.seed ?? 42}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <button
+              type="button"
+              className="hub-mobile-menu-btn dark-stage"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation menu"
+            >
+              <Menu size={16} />
+            </button>
+            <div className="hub-sim-pill">
+              <span className="hub-sim-pill-dot" />
+              <span>SIMULATED VIRTUALIZATION ENVIRONMENT</span>
+              <span className="hub-sim-pill-sep">·</span>
+              <span className="mono">{snap ? `SEED #${snap.config.seed}` : 'ENGINE OFFLINE'}</span>
+            </div>
           </div>
 
           <div className="hub-topbar-icons">
+            <button
+              type="button"
+              className="hub-icon-btn"
+              title={`Switch to ${themeMode === 'light' ? 'Dark' : 'Light'} Workspace`}
+              aria-label="Toggle workspace theme"
+              onClick={toggleThemeMode}
+            >
+              {themeMode === 'light' ? <Moon size={15} /> : <Sun size={15} />}
+            </button>
             <button
               type="button"
               className="hub-icon-btn"
@@ -553,20 +540,20 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
           </div>
         </header>
 
-        {/* Full-bleed 3D Data-Centre Control Room Viewport */}
+        {/* Full-bleed Unboxed 3D Data-Centre Control Room Globe */}
         <div className="hub-3d-viewport">
           <Canvas
             camera={{ position: [0, 0.68, 4.25], fov: 42 }}
             dpr={ADAPTIVE_DPR}
             gl={{ powerPreference: 'high-performance', antialias: true }}
           >
-            <color attach="background" args={['#050912']} />
-            <fog attach="fog" args={['#050912', 4.8, 12.2]} />
-            <ambientLight intensity={0.65} />
-            <directionalLight position={[0, 5.5, 4]} intensity={1.15} color="#e0f2fe" />
-            <pointLight position={[0, 0.9, -1.5]} intensity={1.9} color="#38bdf8" distance={8.5} />
-            <pointLight position={[-3.4, 1.3, -0.2]} intensity={1.25} color="#38bdf8" distance={7.5} />
-            <pointLight position={[3.4, 1.3, -0.2]} intensity={1.25} color="#8b5cf6" distance={7.5} />
+            <color attach="background" args={['#10121a']} />
+            <fog attach="fog" args={['#10121a', 5.0, 12.6]} />
+            <ambientLight intensity={0.72} />
+            <directionalLight position={[0, 5.5, 4]} intensity={1.15} color="#eef2f6" />
+            <pointLight position={[0, 0.9, -1.5]} intensity={1.75} color="#8bb0c9" distance={8.5} />
+            <pointLight position={[-3.4, 1.3, -0.2]} intensity={1.2} color="#7aa3bf" distance={7.5} />
+            <pointLight position={[3.4, 1.3, -0.2]} intensity={1.2} color="#a396cf" distance={7.5} />
 
             <HolographicControlRoomScene />
 
@@ -585,7 +572,7 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
 
           {/* Central Hero Overlay + Flanking 3D Information Displays */}
           <div className="hub-stage-overlay-grid">
-            {/* LEFT FLOATING 3D PANEL — VIRTUALIZATION ARCHITECTURE */}
+            {/* LEFT FLOATING PANEL — VIRTUALIZATION ARCHITECTURE */}
             <motion.section
               className="hub-holo-panel left"
               aria-label="Virtualization Architecture Hierarchy"
@@ -597,13 +584,12 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
               <div className="hub-holo-header">
                 <div className="hub-holo-title-wrap">
                   <Layers size={13} className="cyan-icon" />
-                  <span className="hub-holo-title">VIRTUALIZATION ARCHITECTURE</span>
+                  <span className="hub-holo-title">VIRTUALIZATION STACK</span>
                 </div>
-                <span className="hub-holo-badge cyan">4-LAYER STACK</span>
+                <span className="hub-holo-badge cyan">4 LAYERS</span>
               </div>
 
               <div className="hub-arch-stack">
-                {/* Stage 1: Physical Host */}
                 <div className="hub-arch-node host">
                   <div className="hub-arch-node-icon cyan">
                     <Server size={14} />
@@ -616,7 +602,7 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
                       </span>
                     </div>
                     <span className="hub-arch-node-meta">
-                      Simulated x86_64 Silicon · {(totalRamMiB / 1024).toFixed(0)} GiB RAM
+                      Simulated Silicon · {(totalRamMiB / 1024).toFixed(0)} GiB RAM
                     </span>
                   </div>
                 </div>
@@ -627,7 +613,6 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
                   <span className="hub-arch-conn-label mono">Hardware Abstraction</span>
                 </div>
 
-                {/* Stage 2: Hypervisor */}
                 <div className="hub-arch-node hypervisor">
                   <div className="hub-arch-node-icon blue">
                     <ShieldCheck size={14} />
@@ -638,7 +623,7 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
                       <span className="hub-arch-node-pill mono">{schedulerName}</span>
                     </div>
                     <span className="hub-arch-node-meta">
-                      Type-1 VMM Dispatcher · {quantumTicks}-Tick Quantum
+                      {snap?.cpuVirt?.hypervisorType === 'type2_hosted' ? 'Type-2 Hosted' : 'Type-1 Bare Metal'} · {quantumTicks}t Quantum
                     </span>
                   </div>
                 </div>
@@ -649,7 +634,6 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
                   <span className="hub-arch-conn-label mono">Isolated Partitioning</span>
                 </div>
 
-                {/* Stage 3: Virtual Machines */}
                 <div className="hub-arch-node vms">
                   <div className="hub-arch-node-icon violet">
                     <Boxes size={14} />
@@ -660,7 +644,11 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
                       <span className="hub-arch-node-pill violet mono">{vmCount} Active VMs</span>
                     </div>
                     <span className="hub-arch-node-meta">
-                      VM-01 … VM-0{vmCount} · Guest Memory &amp; Priority Weights
+                      {vmCount === 0
+                        ? 'No VMs provisioned'
+                        : vmCount === 1
+                        ? `${snap!.vms[0]!.name} · Isolated Guest`
+                        : `${snap!.vms[0]!.name} … ${snap!.vms[vmCount - 1]!.name} · Isolated Guests`}
                     </span>
                   </div>
                 </div>
@@ -671,7 +659,6 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
                   <span className="hub-arch-conn-label mono">Time-Sliced Execution</span>
                 </div>
 
-                {/* Stage 4: Virtual CPUs */}
                 <div className="hub-arch-node vcpus">
                   <div className="hub-arch-node-icon cyan">
                     <Cpu size={14} />
@@ -684,7 +671,7 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
                       </span>
                     </div>
                     <span className="hub-arch-node-meta">
-                      Dynamic vCPU-to-pCPU Context Mapping
+                      Deterministic vCPU-to-pCPU Mapping
                     </span>
                   </div>
                 </div>
@@ -734,7 +721,7 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
               </div>
             </motion.div>
 
-            {/* RIGHT FLOATING 3D PANEL — LIVE SIMULATION ACTIVITY */}
+            {/* RIGHT FLOATING PANEL — LIVE SIMULATION ACTIVITY */}
             <motion.section
               className="hub-holo-panel right"
               aria-label="Live Simulation Activity"
@@ -746,52 +733,56 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
               <div className="hub-holo-header">
                 <div className="hub-holo-title-wrap">
                   <Activity size={13} className="cyan-icon" />
-                  <span className="hub-holo-title">LIVE SIMULATION ACTIVITY</span>
+                  <span className="hub-holo-title">SIMULATION ACTIVITY</span>
                 </div>
                 <span className="hub-holo-badge live mono">
                   <i className="hub-live-pulse" /> TICK #{currentTick}
                 </span>
               </div>
 
-              {/* CPU Core Activity Mini Matrix */}
               <div className="hub-activity-section">
                 <div className="hub-activity-sec-head">
-                  <span>PHYSICAL CPU CORE MATRIX (SIMULATED)</span>
+                  <span>CPU CORE MATRIX (SIMULATED)</span>
                   <span className="mono">
                     {executingCoresCount} Exec · {switchingCoresCount} Switch
                   </span>
                 </div>
                 <div className="hub-core-mini-grid">
-                  {liveCores.map((core) => (
-                    <div
-                      key={core.id}
-                      className={`hub-core-mini-cell ${core.state}`}
-                      title={`Core ${core.label}: ${core.state.toUpperCase()} (${core.utilPct}%)`}
-                    >
-                      <div className="hub-core-mini-top">
-                        <span className="mono">{core.label}</span>
-                        <i className={`hub-core-dot ${core.state}`} />
-                      </div>
-                      <div className="hub-core-mini-bar">
-                        <div
-                          className={`hub-core-mini-fill ${core.state}`}
-                          style={{
-                            width: `${
-                              core.state === 'executing'
-                                ? Math.max(35, core.utilPct)
-                                : core.state === 'switching'
-                                ? 50
-                                : Math.max(12, core.utilPct)
-                            }%`,
-                          }}
-                        />
-                      </div>
+                  {liveCores.length === 0 ? (
+                    <div style={{ gridColumn: '1 / -1', fontSize: 10.5, color: '#94a3b8', padding: '8px 4px' }}>
+                      {isOnline ? 'No physical hosts provisioned.' : 'Waiting for simulation snapshot…'}
                     </div>
-                  ))}
+                  ) : (
+                    liveCores.map((core) => (
+                      <div
+                        key={core.id}
+                        className={`hub-core-mini-cell ${core.state}`}
+                        title={`Core ${core.label}: ${core.state.toUpperCase()} (${core.utilPct}%)`}
+                      >
+                        <div className="hub-core-mini-top">
+                          <span className="mono">{core.label}</span>
+                          <i className={`hub-core-dot ${core.state}`} />
+                        </div>
+                        <div className="hub-core-mini-bar">
+                          <div
+                            className={`hub-core-mini-fill ${core.state}`}
+                            style={{
+                              width: `${
+                                core.state === 'executing'
+                                  ? Math.max(35, core.utilPct)
+                                  : core.state === 'switching'
+                                  ? 50
+                                  : Math.max(12, core.utilPct)
+                              }%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    ))
+                  )}
                 </div>
               </div>
 
-              {/* Scheduling & VM Counters */}
               <div className="hub-sched-Telemetry-strip">
                 <div className="hub-sched-stat">
                   <span className="hub-sched-stat-lbl">Active VMs</span>
@@ -809,10 +800,9 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
                 </div>
               </div>
 
-              {/* Simulation Event Feed */}
               <div className="hub-event-feed">
                 <div className="hub-activity-sec-head">
-                  <span>SIMULATION TELEMETRY FEED</span>
+                  <span>ENGINE TELEMETRY FEED</span>
                   <span className="mono">{schedulerName.toUpperCase()}</span>
                 </div>
                 <div className="hub-event-list">
@@ -831,7 +821,7 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
           </div>
         </div>
 
-        {/* Bottom 4 KPI Telemetry Cards matching Screen 5 of the storyboard */}
+        {/* Bottom 4 KPI Telemetry Cards */}
         <motion.div
           className="hub-kpi-bar"
           initial={{ opacity: 0, y: 10 }}
@@ -895,15 +885,15 @@ export function MainHubCommandCenter({ onReplayIntro }: { onReplayIntro: () => v
           <div className="hub-kpi-card" onClick={() => navigate('/labs/analytics')}>
             <div className="hub-kpi-ring-wrap">
               <svg width="44" height="44" viewBox="0 0 44 44">
-                <circle cx="22" cy="22" r="17" stroke="#16243d" strokeWidth="3.6" fill="none" />
+                <circle cx="22" cy="22" r="17" stroke="var(--line-strong)" strokeWidth="3.6" fill="none" />
                 <circle
                   cx="22"
                   cy="22"
                   r="17"
-                  stroke="#22d3ee"
+                  stroke="var(--brand)"
                   strokeWidth="3.6"
                   fill="none"
-                  strokeDasharray={`${Math.max(8, (utilPct / 100) * 106.8)} 106.8`}
+                  strokeDasharray={`${Math.max(4, (utilPct / 100) * 106.8)} 106.8`}
                   strokeLinecap="round"
                   transform="rotate(-90 22 22)"
                   style={{ transition: 'stroke-dasharray 0.35s cubic-bezier(0.22, 1, 0.36, 1)' }}

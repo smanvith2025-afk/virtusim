@@ -58,15 +58,15 @@ TEST(ApiStep2, FullLifecycleSchedulersComparisonAndPersistence) {
     ASSERT_EQ(loaded.status, 200);
     EXPECT_EQ(loaded.body["experiment"]["name"], "rr-run-1");
 
-    // 6. Compare all 5 algorithms side by side with identical seed & workloads
+    // 6. Compare all 6 algorithms side by side with identical seed & workloads
     auto cmp = ctrl.compareAlgorithms(R"({"ticks":30,"quantumTicks":2,"saveToDb":true,"namePrefix":"bench"})");
     ASSERT_EQ(cmp.status, 200) << cmp.body.dump();
-    ASSERT_EQ(cmp.body["runs"].size(), 5u);
+    ASSERT_EQ(cmp.body["runs"].size(), 6u);
 
     // Verify re-running compareAlgorithms produces identical digests per algorithm
     auto cmp2 = ctrl.compareAlgorithms(R"({"ticks":30,"quantumTicks":2,"saveToDb":false})");
     ASSERT_EQ(cmp2.status, 200);
-    for (std::size_t i = 0; i < 5; ++i) {
+    for (std::size_t i = 0; i < 6; ++i) {
         EXPECT_EQ(cmp.body["runs"][i]["digest"], cmp2.body["runs"][i]["digest"]);
     }
 

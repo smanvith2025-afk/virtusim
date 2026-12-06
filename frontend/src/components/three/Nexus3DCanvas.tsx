@@ -1,6 +1,6 @@
 import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Canvas, useFrame } from '@react-three/fiber';
-import { Html, Line, OrbitControls } from '@react-three/drei';
+import { Line, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
 import { Sparkles } from 'lucide-react';
 import type { Host, PhysicalCore, Snapshot, VirtualMachine } from '../../api/types';
@@ -8,7 +8,7 @@ import { api } from '../../api/rest';
 import { engineStore, useEngine } from '../../state/engineStore';
 import { fmtMiB, fmtPct, topology, vcpuLabel } from '../../lib/format';
 import { STATE_COLOR, coreColor, vmPaletteColor } from '../../theme/stateColors';
-import { ADAPTIVE_DPR, dampVector3 } from './threeUtils';
+import { ADAPTIVE_DPR, Html, dampVector3 } from './threeUtils';
 
 type CameraPreset = 'iso' | 'top' | 'hostA' | 'hostB';
 

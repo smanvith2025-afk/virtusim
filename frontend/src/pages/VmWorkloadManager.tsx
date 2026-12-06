@@ -1,9 +1,10 @@
 import { useState, type FormEvent } from 'react';
-import { Boxes, Plus, Sparkles } from 'lucide-react';
+import { Boxes, Camera, Copy, Plus, RotateCcw, Sparkles } from 'lucide-react';
 import type { VirtualMachine } from '../api/types';
 import { api } from '../api/rest';
 import { engineStore, useEngine } from '../state/engineStore';
 import { WorkloadTable } from '../components/command/Tables';
+import { ParamHint } from '../components/ui/LabScaffold';
 import { Panel, StateBadge } from '../components/ui/Panel';
 import { fmtMiB, topology } from '../lib/format';
 import { vcpuColor, vmColor, vmPaletteColor } from '../theme/stateColors';
@@ -11,6 +12,7 @@ import { vcpuColor, vmColor, vmPaletteColor } from '../theme/stateColors';
 export function VmWorkloadManager() {
   const snap = useEngine((s) => s.snapshot);
   const busy = useEngine((s) => s.busy);
+  const lastError = useEngine((s) => s.lastError);
   const run = engineStore.exec;
 
   // Create VM form state
@@ -39,27 +41,71 @@ export function VmWorkloadManager() {
   const [batchMinPrio, setBatchMinPrio] = useState('1');
   const [batchMaxPrio, setBatchMaxPrio] = useState('10');
 
+  // Validation banner + per-VM custom RAM resize map
+  const [formValidation, setFormValidation] = useState<string | null>(null);
+  const [customRamByVm, setCustomRamByVm] = useState<Record<number, string>>({});
+
   if (!snap) {
     return <div className="hint mono">Waiting for engine snapshot…</div>;
   }
 
   const t = topology(snap);
-  const effectiveHost = vmHostId === '' ? snap.hosts[0]?.id : vmHostId;
-  const effectiveVm = wlVmId === '' ? snap.vms[0]?.id : wlVmId;
+  const effectiveHost = vmHostId !== '' && snap.hosts.some((h) => h.id === vmHostId) ? vmHostId : snap.hosts[0]?.id;
+  const effectiveVm = wlVmId !== '' && snap.vms.some((v) => v.id === wlVmId) ? wlVmId : snap.vms[0]?.id;
   const selectedVmObj = effectiveVm != null ? t.vmById.get(effectiveVm) : undefined;
+  const selectedHostObj = effectiveHost != null ? t.hostById.get(effectiveHost) : undefined;
+  const defaultQuota = snap.security?.defaultQuota;
+  const secPolicy = snap.security?.policy;
 
   const submitVm = async (e: FormEvent) => {
     e.preventDefault();
-    if (effectiveHost == null) return;
-    const placeholder = `vm-${String(snap.vms.length + 1).padStart(2, '0')}`;
+    if (effectiveHost == null || !selectedHostObj) return;
+    const effName = (vmName || `vm-${String(snap.vms.length + 1).padStart(2, '0')}`).trim();
+    const reqRam = Number(vmRam);
+    const reqPrio = Number(vmPriority || '0');
+    const reqWt = Number(vmWeight || '100');
+    const freeRam = selectedHostObj.ramMiB - selectedHostObj.allocatedRamMiB;
+
+    if (!/^[A-Za-z0-9 _.-]{1,32}$/.test(effName)) {
+      setFormValidation('VM Name must be 1–32 chars of [A-Za-z0-9 _.-].');
+      return;
+    }
+    if (!Number.isInteger(reqRam) || reqRam < 256) {
+      setFormValidation('VM RAM must be at least 256 MiB.');
+      return;
+    }
+    if (reqRam > freeRam) {
+      setFormValidation(
+        `Host '${selectedHostObj.name}' only has ${fmtMiB(freeRam)} free RAM (requested ${fmtMiB(reqRam)}).`,
+      );
+      return;
+    }
+    if (secPolicy?.enforceVcpuQuotas && defaultQuota && vmVcpus > defaultQuota.maxVcpus) {
+      setFormValidation(
+        `Requested ${vmVcpus} vCPUs exceeds active VCPU_QUOTA (${defaultQuota.maxVcpus}). Adjust quota in Security Center.`,
+      );
+      return;
+    }
+    if (secPolicy?.enforceMemoryQuotas && defaultQuota && reqRam > defaultQuota.maxRamMiB) {
+      setFormValidation(
+        `Requested ${fmtMiB(reqRam)} exceeds active RAM_QUOTA (${fmtMiB(defaultQuota.maxRamMiB)}).`,
+      );
+      return;
+    }
+    if (reqPrio < 0 || reqPrio > 99 || reqWt < 1 || reqWt > 10000) {
+      setFormValidation('VM priority must be [0..99] and weight [1..10000].');
+      return;
+    }
+
+    setFormValidation(null);
     const ok = await run(() =>
       api.createVm({
-        name: vmName || placeholder,
+        name: effName,
         hostId: effectiveHost,
         vcpus: vmVcpus,
-        ramMiB: Number(vmRam) || 2048,
-        priority: Number(vmPriority) || 5,
-        weight: Number(vmWeight) || 100,
+        ramMiB: reqRam,
+        priority: reqPrio,
+        weight: reqWt,
       }),
     );
     if (ok) setVmName('');
@@ -68,16 +114,39 @@ export function VmWorkloadManager() {
   const submitWorkload = async (e: FormEvent) => {
     e.preventDefault();
     if (effectiveVm == null) return;
-    const placeholder = `job-${snap.workloads.length + 1}`;
+    const effName = (wlName || `job-${snap.workloads.length + 1}`).trim();
+    const burstVal = wlBurst === '' ? undefined : Number(wlBurst);
+    const arrVal = wlArrival === '' ? undefined : Number(wlArrival);
+    const prioVal = Number(wlPriority || '0');
+    const wtVal = Number(wlWeight || '100');
+
+    if (!/^[A-Za-z0-9 _.-]{1,32}$/.test(effName)) {
+      setFormValidation('Workload name must be 1–32 chars of [A-Za-z0-9 _.-].');
+      return;
+    }
+    if (burstVal !== undefined && (burstVal < 1 || burstVal > 100000)) {
+      setFormValidation('Workload burst ticks must be between 1 and 100,000.');
+      return;
+    }
+    if (arrVal !== undefined && arrVal < snap.clock.tick) {
+      setFormValidation(`Arrival tick (${arrVal}) cannot be earlier than current clock (t${snap.clock.tick}).`);
+      return;
+    }
+    if (prioVal < 0 || prioVal > 99 || wtVal < 1 || wtVal > 10000) {
+      setFormValidation('Workload priority must be [0..99] and weight [1..10000].');
+      return;
+    }
+
+    setFormValidation(null);
     const ok = await run(() =>
       api.createWorkload({
         vmId: effectiveVm,
         targetVcpuId: wlVcpuId === '' ? undefined : Number(wlVcpuId),
-        name: wlName || placeholder,
-        burstTicks: wlBurst === '' ? undefined : Number(wlBurst),
-        arrivalTick: wlArrival === '' ? undefined : Number(wlArrival),
-        priority: Number(wlPriority) || 5,
-        weight: Number(wlWeight) || 100,
+        name: effName,
+        burstTicks: burstVal,
+        arrivalTick: arrVal,
+        priority: prioVal,
+        weight: wtVal,
       }),
     );
     if (ok) setWlName('');
@@ -124,6 +193,22 @@ export function VmWorkloadManager() {
           </button>
         </div>
       </div>
+
+      {(lastError || formValidation) && (
+        <div className="err">
+          <strong>{formValidation ? 'VALIDATION' : lastError!.code}:</strong>
+          <span>{formValidation ?? lastError!.message}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setFormValidation(null);
+              engineStore.clearError();
+            }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Visual Virtual Machine Node Cards */}
       <Panel
@@ -217,19 +302,31 @@ export function VmWorkloadManager() {
                     })}
                   </div>
 
-                  <div style={{ display: 'flex', gap: 5, marginTop: 'auto', paddingTop: 4 }}>
+                  <div style={{ display: 'flex', gap: 5, marginTop: 'auto', paddingTop: 4, flexWrap: 'wrap' }}>
                     {vm.state !== 'running' ? (
                       <button
                         className="btn-xs primary"
                         disabled={busy}
-                        onClick={() => run(() => api.vmLifecycle(vm.id, vm.state === 'paused' ? 'resume' : 'start'))}
+                        onClick={() =>
+                          run(() =>
+                            api.vmLifecycle(
+                              vm.id,
+                              vm.state === 'paused' || vm.state === 'suspended' ? 'resume' : 'start',
+                            ),
+                          )
+                        }
                       >
-                        {vm.state === 'paused' ? 'Resume' : 'Start'}
+                        {vm.state === 'paused' || vm.state === 'suspended' ? 'Resume' : 'Start'}
                       </button>
                     ) : (
-                      <button className="btn-xs" disabled={busy} onClick={() => run(() => api.vmLifecycle(vm.id, 'pause'))}>
-                        Pause
-                      </button>
+                      <>
+                        <button className="btn-xs" disabled={busy} onClick={() => run(() => api.vmLifecycle(vm.id, 'pause'))}>
+                          Pause
+                        </button>
+                        <button className="btn-xs" disabled={busy} onClick={() => run(() => api.vmLifecycle(vm.id, 'suspend'))}>
+                          Suspend
+                        </button>
+                      </>
                     )}
                     {vm.state !== 'stopped' && (
                       <button className="btn-xs" disabled={busy} onClick={() => run(() => api.vmLifecycle(vm.id, 'stop'))}>
@@ -244,6 +341,59 @@ export function VmWorkloadManager() {
                     >
                       <Plus size={11} /> vCPU
                     </button>
+                    <button
+                      className="btn-xs"
+                      disabled={busy}
+                      onClick={() => run(() => api.snapshotVm(vm.id, `${vm.name}-snap-t${snap.clock.tick}`))}
+                      title="Capture VM state & RAM snapshot"
+                    >
+                      <Camera size={11} /> Snap
+                    </button>
+                    <button
+                      className="btn-xs"
+                      disabled={busy}
+                      onClick={() => run(() => api.cloneVm(vm.id, `${vm.name}-clone-${snap.vms.length + 1}`))}
+                      title="Clone VM configuration & reserve host RAM"
+                    >
+                      <Copy size={11} /> Clone
+                    </button>
+                    <button
+                      className="btn-xs"
+                      disabled={busy}
+                      onClick={() => run(() => api.resizeVm(vm.id, vm.ramMiB + 512))}
+                      title="Increase allocated RAM (+512 MiB; checked against host free RAM & Security Quota)"
+                    >
+                      +512M
+                    </button>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                      <input
+                        type="number"
+                        min={256}
+                        step={256}
+                        aria-label={`Custom RAM MiB for ${vm.name}`}
+                        className="inp mono"
+                        value={customRamByVm[vm.id] ?? String(vm.ramMiB)}
+                        onChange={(e) => setCustomRamByVm((m) => ({ ...m, [vm.id]: e.target.value }))}
+                        style={{ width: 64, height: 22, padding: '1px 5px', fontSize: 10.5 }}
+                      />
+                      <button
+                        type="button"
+                        className="btn-xs"
+                        disabled={busy}
+                        onClick={() => {
+                          const target = Number(customRamByVm[vm.id] ?? vm.ramMiB);
+                          if (!Number.isInteger(target) || target < 256) {
+                            setFormValidation('Custom VM RAM must be an integer >= 256 MiB.');
+                            return;
+                          }
+                          setFormValidation(null);
+                          run(() => api.resizeVm(vm.id, target));
+                        }}
+                        title="Resize VM RAM to exact MiB value"
+                      >
+                        Set RAM
+                      </button>
+                    </span>
                     <button
                       className="btn-xs danger"
                       style={{ marginLeft: 'auto' }}
@@ -304,20 +454,26 @@ export function VmWorkloadManager() {
                 </div>
               </label>
               <label className="fld">
-                Simulated RAM (MiB)
+                <ParamHint label="Simulated RAM" unit="MiB" hint="Must fit within host free RAM and VM Security RAM_QUOTA" />
                 <input className="inp" value={vmRam} onChange={(e) => setVmRam(e.target.value.replace(/\D/g, ''))} />
               </label>
             </div>
             <div className="row">
               <label className="fld">
-                Default Priority (1–20)
+                <ParamHint label="Default Priority" unit="0–99" hint="Assigned to vCPUs created on this VM" />
                 <input className="inp" value={vmPriority} onChange={(e) => setVmPriority(e.target.value.replace(/\D/g, ''))} />
               </label>
               <label className="fld">
-                Fair Weight (1–10000)
+                <ParamHint label="Fair Weight" unit="1–10000" hint="WeightedFair vCPU CPU-share weight" />
                 <input className="inp" value={vmWeight} onChange={(e) => setVmWeight(e.target.value.replace(/\D/g, ''))} />
               </label>
             </div>
+            {selectedHostObj && (
+              <div className="mono faint" style={{ fontSize: 10.5 }}>
+                Host Free RAM: {fmtMiB(selectedHostObj.ramMiB - selectedHostObj.allocatedRamMiB)}
+                {defaultQuota ? ` · Quota Cap: ${defaultQuota.maxVcpus} vCPUs / ${fmtMiB(defaultQuota.maxRamMiB)}` : ''}
+              </div>
+            )}
             <button className="btn primary" type="submit" disabled={busy || effectiveHost == null}>
               Provision VM ({vmVcpus} vCPUs · prio {vmPriority} · wt {vmWeight})
             </button>
@@ -438,6 +594,59 @@ export function VmWorkloadManager() {
         </Panel>
       </div>
 
+      {snap.vmSnapshots && snap.vmSnapshots.length > 0 && (
+        <Panel
+          title="Captured VM Snapshots & Restore Points"
+          tag={<span className="tag violet">{snap.vmSnapshots.length} snapshots</span>}
+          flush
+        >
+          <div className="table-scroll">
+            <table className="grid">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>VM</th>
+                  <th>Snapshot Label</th>
+                  <th>Captured State</th>
+                  <th className="num">RAM / vCPUs</th>
+                  <th className="num">Tick</th>
+                  <th className="num">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {snap.vmSnapshots.map((s) => {
+                  const targetVm = t.vmById.get(s.vmId);
+                  return (
+                    <tr key={s.id}>
+                      <td className="mono faint">#{s.id}</td>
+                      <td className="mono">{targetVm?.name ?? `vm-${s.vmId}`}</td>
+                      <td className="mono">{s.label}</td>
+                      <td>
+                        <StateBadge label={s.capturedState} color={vmColor(s.capturedState)} />
+                      </td>
+                      <td className="num mono">
+                        {fmtMiB(s.ramMiB)} · {s.vcpuCount} vCPU
+                      </td>
+                      <td className="num mono">t{s.tick}</td>
+                      <td className="num">
+                        <button
+                          type="button"
+                          className="btn-xs primary"
+                          disabled={busy || !targetVm}
+                          onClick={() => run(() => api.restoreVmSnapshot(s.vmId, s.id))}
+                        >
+                          <RotateCcw size={11} /> Restore
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </Panel>
+      )}
+
       <Panel
         title="Fine-Grained Virtual Machine & vCPU Parameter Matrix"
         flush
@@ -446,30 +655,32 @@ export function VmWorkloadManager() {
         {snap.vms.length === 0 ? (
           <div className="empty-row">No virtual machines created yet.</div>
         ) : (
-          <table className="grid">
-            <thead>
-              <tr>
-                <th>VM / vCPU</th>
-                <th>Host / Core</th>
-                <th>State</th>
-                <th className="num">Priority</th>
-                <th className="num">Weight</th>
-                <th>CPU Affinity</th>
-                <th className="num">Run / Wait</th>
-                <th className="num">vRuntime</th>
-                <th className="num">Sw / Preempt / Mig</th>
-                <th className="num">Lifecycle &amp; Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {snap.vms.map((vm) => {
-                const host = t.hostById.get(vm.hostId);
-                return (
-                  <VmRows key={vm.id} vm={vm} hostName={host?.name ?? `h${vm.hostId}`} hostCores={host?.cores.map((c) => c.id) ?? []} busy={busy} />
-                );
-              })}
-            </tbody>
-          </table>
+          <div className="table-scroll">
+            <table className="grid">
+              <thead>
+                <tr>
+                  <th>VM / vCPU</th>
+                  <th>Host / Core</th>
+                  <th>State</th>
+                  <th className="num">Priority</th>
+                  <th className="num">Weight</th>
+                  <th>CPU Affinity</th>
+                  <th className="num">Run / Wait</th>
+                  <th className="num">vRuntime</th>
+                  <th className="num">Sw / Preempt / Mig</th>
+                  <th className="num">Lifecycle &amp; Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {snap.vms.map((vm) => {
+                  const host = t.hostById.get(vm.hostId);
+                  return (
+                    <VmRows key={vm.id} vm={vm} hostName={host?.name ?? `h${vm.hostId}`} hostCores={host?.cores.map((c) => c.id) ?? []} busy={busy} />
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
       </Panel>
 
@@ -492,7 +703,7 @@ function VmRows({
   const run = engineStore.exec;
   return (
     <>
-      <tr style={{ background: 'rgba(20, 27, 45, 0.55)' }}>
+      <tr style={{ background: 'var(--panel-2)' }}>
         <td className="mono">
           <strong>{vm.name}</strong> <span className="faint">(id {vm.id} · {fmtMiB(vm.ramMiB)})</span>
         </td>
@@ -511,15 +722,27 @@ function VmRows({
             {vm.state !== 'running' && (
               <button
                 className="btn-xs primary"
-                disabled={busy}
-                onClick={() => run(() => api.vmLifecycle(vm.id, vm.state === 'paused' ? 'resume' : 'start'))}
+                disabled={busy || vm.state === 'migrating'}
+                onClick={() =>
+                  run(() =>
+                    api.vmLifecycle(
+                      vm.id,
+                      vm.state === 'paused' || vm.state === 'suspended' ? 'resume' : 'start',
+                    ),
+                  )
+                }
               >
-                {vm.state === 'paused' ? 'Resume' : 'Start'}
+                {vm.state === 'paused' || vm.state === 'suspended' ? 'Resume' : 'Start'}
               </button>
             )}
             {vm.state === 'running' && (
               <button className="btn-xs" disabled={busy} onClick={() => run(() => api.vmLifecycle(vm.id, 'pause'))}>
                 Pause
+              </button>
+            )}
+            {(vm.state === 'running' || vm.state === 'paused') && (
+              <button className="btn-xs" disabled={busy} onClick={() => run(() => api.vmLifecycle(vm.id, 'suspend'))}>
+                Suspend
               </button>
             )}
             {vm.state !== 'stopped' && (
@@ -559,6 +782,7 @@ function VmRows({
             </td>
             <td className="num">
               <input
+                key={`prio-${v.id}-${v.priority ?? 0}`}
                 className="inp"
                 style={{ width: 54, height: 22, textAlign: 'right' }}
                 type="number"
@@ -575,6 +799,7 @@ function VmRows({
             </td>
             <td className="num">
               <input
+                key={`wt-${v.id}-${v.weight ?? 100}`}
                 className="inp"
                 style={{ width: 68, height: 22, textAlign: 'right' }}
                 type="number"

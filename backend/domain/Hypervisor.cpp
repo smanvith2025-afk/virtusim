@@ -113,8 +113,8 @@ VirtualCpu& Hypervisor::configureVcpu(Id vcpuId, std::optional<int> priority, st
 
 void Hypervisor::deleteVm(Id vmId) {
     VirtualMachine& v = vm(vmId);
-    if (v.state == VmState::Running || v.state == VmState::Migrating)
-        throw SimError(ErrorCode::InvalidState, "stop or pause VM '" + v.name + "' before deleting");
+    if (v.state == VmState::Running || v.state == VmState::Starting || v.state == VmState::Migrating)
+        throw SimError(ErrorCode::InvalidState, "stop, suspend, or pause VM '" + v.name + "' before deleting");
     for (Id vcpuId : v.vcpuIds) {
         VirtualCpu& vc = vcpu(vcpuId);
         if (vc.coreId.has_value() || vc.state == VcpuState::Running)

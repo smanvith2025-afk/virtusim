@@ -4,11 +4,13 @@
 export type Id = number;
 
 export type CoreState = 'idle' | 'executing' | 'switching' | 'overloaded' | 'disabled';
-export type VmState = 'created' | 'running' | 'paused' | 'stopped' | 'migrating' | 'error';
+export type VmState = 'created' | 'starting' | 'running' | 'paused' | 'suspended' | 'stopped' | 'migrating' | 'error';
 export type VcpuState = 'idle' | 'ready' | 'running';
-export type WorkloadState = 'pending' | 'ready' | 'running' | 'completed';
+export type WorkloadState = 'pending' | 'ready' | 'running' | 'blocked' | 'completed';
 export type SimRunState = 'stopped' | 'running' | 'paused';
-export type SchedulerAlgorithm = 'FCFS' | 'RoundRobin' | 'Priority' | 'SJF' | 'WeightedFair';
+export type SchedulerAlgorithm = 'FCFS' | 'RoundRobin' | 'Priority' | 'SJF' | 'SRTF' | 'WeightedFair';
+export type HypervisorType = 'type1_bare_metal' | 'type2_hosted';
+export type CpuVirtMode = 'trap_and_emulate' | 'binary_translation' | 'hardware_assisted';
 export type ContextSwitchReason =
   | 'quantum_expired'
   | 'priority_preemption'
@@ -86,8 +88,12 @@ export interface Workload {
   remainingTicks: number;
   executedTicks?: number;
   priority: number;
+  effectivePriority?: number;
+  agingBoost?: number;
   weight?: number;
   burstFromRng: boolean;
+  ioWaitTicksRemaining?: number;
+  blockedWaitTotalTicks?: number;
   vcpuId: Id | null;
   firstRunTick: number | null;
   completionTick: number | null;
@@ -119,6 +125,14 @@ export type EventType =
   | 'CORE_BECAME_IDLE'
   | 'VCPU_MIGRATED'
   | 'TICK_ADVANCED'
+  | 'HYPERVISOR_MODE_CHANGED'
+  | 'VM_EXIT_TRAPPED'
+  | 'VM_SUSPENDED'
+  | 'VM_SNAPSHOT_CREATED'
+  | 'VM_SNAPSHOT_RESTORED'
+  | 'VM_CLONED'
+  | 'WORKLOAD_BLOCKED'
+  | 'WORKLOAD_UNBLOCKED'
   | 'MEMORY_CONFIGURED'
   | 'PAGE_TABLE_UPDATED'
   | 'TLB_HIT'
@@ -127,6 +141,10 @@ export type EventType =
   | 'ADDRESS_TRANSLATED'
   | 'PAGE_FAULT_OCCURRED'
   | 'TLB_FLUSHED'
+  | 'PAGING_CONFIGURED'
+  | 'PAGE_REPLACED'
+  | 'MEMORY_BALLOON_ADJUSTED'
+  | 'KSM_PAGES_DEDUPLICATED'
   | 'MIGRATION_PREPARED'
   | 'MIGRATION_STARTED'
   | 'MIGRATION_PRECOPY_ITERATION'
@@ -134,6 +152,12 @@ export type EventType =
   | 'MIGRATION_COMPLETED'
   | 'MIGRATION_FAILED'
   | 'MIGRATION_CANCELLED'
+  | 'STORAGE_DISK_CREATED'
+  | 'STORAGE_IO_PROCESSED'
+  | 'STORAGE_SNAPSHOT_CREATED'
+  | 'VIRTUAL_SWITCH_CREATED'
+  | 'PACKET_ROUTED'
+  | 'PACKET_DROPPED'
   | 'ISOLATION_BOUNDARY_CREATED'
   | 'RESOURCE_ACCESS_GRANTED'
   | 'RESOURCE_ACCESS_DENIED'
@@ -163,6 +187,8 @@ export interface SchedulerConfig {
   preemptive: boolean;
   higherNumberHigherPriority: boolean;
   contextSwitchOverheadTicks: number;
+  agingEnabled?: boolean;
+  agingIntervalTicks?: number;
 }
 
 export interface ContextSwitchRecord {
@@ -245,6 +271,7 @@ export interface SimulationMetrics {
   completedWorkloads: number;
   runningWorkloads: number;
   readyWorkloads: number;
+  blockedWorkloads?: number;
   pendingWorkloads: number;
   totalWorkloads: number;
   avgWaitingTicks: number;
@@ -256,6 +283,7 @@ export interface SimulationMetrics {
   throughputPerSec: number;
   throughputPer100Ticks: number;
   jainFairnessIndex: number;
+  loadBalanceImbalancePct?: number;
   hosts: HostMetricsSummary[];
   cores: CoreMetricsSummary[];
   vcpus: VcpuMetricsSummary[];
@@ -276,6 +304,31 @@ export interface EngineConfig {
   maxTicksPerStep: number;
 }
 
+export interface CpuVirtTelemetry {
+  hypervisorType: HypervisorType;
+  mode: CpuVirtMode;
+  vmEntries: number;
+  vmExits: number;
+  ringTraps: number;
+  translatedBlocks: number;
+  lastTrapInstruction: string;
+  cpuOvercommitRatio: number;
+}
+
+export interface VmSnapshotRecord {
+  id: Id;
+  vmId: Id;
+  label: string;
+  tick: number;
+  timeUs: number;
+  hostId: Id;
+  vcpuCount: number;
+  ramMiB: number;
+  capturedState: VmState;
+  priority: number;
+  weight: number;
+}
+
 export interface Snapshot {
   simulated: true;
   epoch: number;
@@ -284,14 +337,19 @@ export interface Snapshot {
   clock: { tick: number; timeUs: number; timestepUs: number };
   run: { mode: string; state?: SimRunState; note: string };
   config: EngineConfig;
+  cpuVirt?: CpuVirtTelemetry;
   hosts: Host[];
   vms: VirtualMachine[];
+  vmSnapshots?: VmSnapshotRecord[];
   workloads: Workload[];
   contextSwitches?: ContextSwitchRecord[];
   timeline?: CoreTimelineSegment[];
   metrics?: SimulationMetrics;
   memory?: MemoryState;
+  paging?: PagingState;
   migration?: MigrationStatePayload;
+  storage?: StorageState;
+  network?: NetworkState;
   security?: SecurityStatePayload;
 }
 
@@ -308,6 +366,7 @@ export interface MemoryConfig {
   pageWalkLevelLatencyNs: number;
   pageFaultPenaltyNs: number;
   autoAllocateOnFault: boolean;
+  hugePagesEnabled?: boolean;
 }
 
 export interface TlbEntryDto {
@@ -399,6 +458,8 @@ export interface MemoryMetrics {
   eptViolations: number;
   tlbEvictions: number;
   tlbFlushes: number;
+  tlbShootdowns?: number;
+  hugePageHits?: number;
   totalLatencyNs: number;
   averageLatencyNs: number;
 }
@@ -438,6 +499,143 @@ export interface MemoryState {
   lastExperiment: MemoryExperimentReport | null;
 }
 
+// ---- Phase 4: Paging & Frame Management Types ------------------------------
+
+export type PageReplacementAlgorithm = 'FIFO' | 'LRU' | 'OPT' | 'CLOCK';
+
+export interface PagingConfig {
+  algorithm: PageReplacementAlgorithm;
+  frameCount: number;
+  pageSizeKiB: number;
+  avgObjectBytes: number;
+  workingSetWindow: number;
+  hugePagesEnabled: boolean;
+  ksmAutoEnabled: boolean;
+}
+
+export interface PhysicalFrameDto {
+  frameNumber: number;
+  occupied: boolean;
+  ownerVmId: Id | null;
+  vpn: number | null;
+  referenced: boolean;
+  dirty: boolean;
+  hugePage: boolean;
+  cowShared: boolean;
+  refCount: number;
+  loadedOrder: number;
+  lastAccessOrder: number;
+  loadedTick: number;
+  contentHash: number;
+  sharedAliases: Array<{ vmId: Id; vpn: number }>;
+}
+
+export interface SwapSlotDto {
+  vmId: Id;
+  vpn: number;
+  dirty: boolean;
+  writebackCount: number;
+  lastSwappedTick: number;
+}
+
+export interface VmPagingQuotaDto {
+  vmId: Id;
+  maxFrames: number;
+  balloonInflatedFrames: number;
+  effectiveLimit: number;
+  residentFrames: number;
+  dirtyFrames: number;
+  cowSharedPages: number;
+  swappedPages: number;
+  workingSetSize: number;
+  thrashingDetected: boolean;
+  pressurePct: number;
+}
+
+export interface PagingStepRecord {
+  stepIndex: number;
+  tick: number;
+  vmId: Id;
+  vpn: number;
+  write: boolean;
+  hit: boolean;
+  pageFault: boolean;
+  swapIn: boolean;
+  dirtyWriteback: boolean;
+  cowBreak: boolean;
+  frameNumber: number;
+  evictedVmId: Id | null;
+  evictedVpn: number | null;
+  clockHandAfter: number;
+  workingSetSize: number;
+  thrashing: boolean;
+  algorithm: string;
+  action: string;
+  explanation: string;
+}
+
+export interface PagingMetrics {
+  totalAccesses: number;
+  pageHits: number;
+  pageFaults: number;
+  hitRatio: number;
+  faultRate: number;
+  evictions: number;
+  dirtyWritebacks: number;
+  swapIns: number;
+  cowFaults: number;
+  ksmMergedPages: number;
+  ksmFramesSaved: number;
+  balloonReclaimedFrames: number;
+  internalFragmentationPct: number;
+  externalFragmentationPct: number;
+  usedFrames: number;
+  freeFrames: number;
+  sharedFrames: number;
+  swapUsed: number;
+  workingSetSize: number;
+  thrashingDetected: boolean;
+}
+
+export interface PagingAlgorithmResult {
+  algorithm: PageReplacementAlgorithm;
+  accesses: number;
+  hits: number;
+  pageFaults: number;
+  evictions: number;
+  dirtyWritebacks: number;
+  hitRatio: number;
+  faultRate: number;
+  trace: PagingStepRecord[];
+}
+
+export interface PagingComparisonReport {
+  vmId: Id;
+  frameCount: number;
+  sequence: number[];
+  runs: PagingAlgorithmResult[];
+  summary: string;
+}
+
+export interface KsmScanResult {
+  duplicateGroupsFound: number;
+  pagesShared: number;
+  framesReclaimed: number;
+  detail: string;
+}
+
+export interface PagingState {
+  simulated: true;
+  config: PagingConfig;
+  clockHand: number;
+  frames: PhysicalFrameDto[];
+  swapSlots: SwapSlotDto[];
+  quotas: VmPagingQuotaDto[];
+  metrics: PagingMetrics;
+  history: PagingStepRecord[];
+  lastComparison: PagingComparisonReport | null;
+}
+
 // ---- P7 VM Migration Types -------------------------------------------------
 
 export type MigrationStateName =
@@ -452,10 +650,24 @@ export type MigrationStateName =
   | 'FAILED'
   | 'CANCELLED';
 
+export type MigrationMode = 'COLD' | 'WARM' | 'LIVE_PRECOPY' | 'POST_COPY';
+
+export interface MigrationCandidateScore {
+  hostId: Id;
+  hostName: string;
+  eligible: boolean;
+  freeRamMiB: number;
+  freeCores: number;
+  cpuUtilPct: number;
+  score: number;
+  reason: string;
+}
+
 export interface MigrationConfig {
   vmId: Id;
   sourceHostId: Id;
   destHostId: Id;
+  mode?: MigrationMode;
   vmMemoryMiB: number;
   bandwidthMiBPerSec: number;
   dirtyPageRateMiBPerSec: number;
@@ -528,6 +740,156 @@ export interface MigrationStatePayload {
   simulated: true;
   activeSession: MigrationSession;
   history: MigrationSession[];
+}
+
+// ---- Phase 5: Storage & Network Virtualization Types -----------------------
+
+export type DiskProvisioningMode = 'THICK' | 'THIN';
+export type IoBackendMode = 'EMULATED_IDE' | 'PARAVIRT_VIRTIO' | 'PASSTHROUGH_NVME';
+export type StorageFormat = 'RAW' | 'QCOW2';
+
+export interface StoragePoolDto {
+  totalCapacityGiB: number;
+  thickAllocatedGiB: number;
+  thinUsedGiB: number;
+  usedPoolGiB: number;
+  freePoolGiB: number;
+  virtualProvisionedGiB: number;
+  overcommitRatio: number;
+}
+
+export interface VirtualDiskDto {
+  id: Id;
+  name: string;
+  vmId: Id;
+  hostId: Id;
+  format: StorageFormat;
+  provisioning: DiskProvisioningMode;
+  ioBackend: IoBackendMode;
+  virtualSizeGiB: number;
+  allocatedGiB: number;
+  queueDepth: number;
+  iommuDmaEnabled: boolean;
+  snapshotCount: number;
+  readOps: number;
+  writeOps: number;
+  lastIops: number;
+  avgLatencyUs: number;
+  irqCount: number;
+  vmExitCount: number;
+}
+
+export interface StorageSnapshotDto {
+  id: Id;
+  diskId: Id;
+  parentSnapshotId: Id | null;
+  label: string;
+  deltaGiB: number;
+  createdTick: number;
+}
+
+export interface StorageIoRecord {
+  id: number;
+  tick: number;
+  diskId: Id;
+  vmId: Id;
+  op: string;
+  ioPath: string;
+  sizeKiB: number;
+  queueDepth: number;
+  interruptsGenerated: number;
+  vmExitsTriggered: number;
+  latencyUs: number;
+  iops: number;
+  thinExpanded: boolean;
+}
+
+export interface StorageMetrics {
+  totalIoOps: number;
+  totalReadOps: number;
+  totalWriteOps: number;
+  totalInterrupts: number;
+  totalVmExitsForIo: number;
+  totalDmaTransfers: number;
+  aggregateIops: number;
+  averageLatencyUs: number;
+}
+
+export interface StorageState {
+  simulated: true;
+  pool: StoragePoolDto;
+  disks: VirtualDiskDto[];
+  snapshots: StorageSnapshotDto[];
+  ioHistory: StorageIoRecord[];
+  metrics: StorageMetrics;
+}
+
+export type SwitchForwardingMode = 'LINUX_BRIDGE' | 'OPENVSWITCH' | 'SRIOV_VEB';
+export type NetworkPathMode = 'NAT' | 'BRIDGED' | 'HOST_ONLY';
+
+export interface VirtualSwitchDto {
+  id: Id;
+  name: string;
+  hostId: Id;
+  forwardingMode: SwitchForwardingMode;
+  pathMode: NetworkPathMode;
+  vlanIsolationEnabled: boolean;
+  linkBandwidthMbps: number;
+  baseLatencyUs?: number;
+  packetLossPct?: number;
+  utilizedMbps: number;
+  packetsRouted: number;
+  packetsDropped: number;
+}
+
+export interface VirtualNicDto {
+  id: Id;
+  name: string;
+  vmId: Id;
+  hostId: Id;
+  switchId: Id;
+  macAddress: string;
+  vlanId: number;
+  linkUp: boolean;
+  srIovVf: boolean;
+  txPackets: number;
+  rxPackets: number;
+  droppedPackets: number;
+}
+
+export interface PacketTraceRecord {
+  id: number;
+  tick: number;
+  sourceNicId: Id;
+  destNicId: Id;
+  sourceVmId: Id;
+  destVmId: Id;
+  switchId: Id;
+  vlanId: number;
+  packetBytes: number;
+  delivered: boolean;
+  crossHost: boolean;
+  dropReason: string;
+  latencyUs: number;
+  throughputMbps: number;
+  hops: string[];
+}
+
+export interface NetworkMetrics {
+  totalPackets: number;
+  deliveredPackets: number;
+  droppedPackets: number;
+  deliveryRatio: number;
+  averageLatencyUs: number;
+  aggregateThroughputMbps: number;
+}
+
+export interface NetworkState {
+  simulated: true;
+  switches: VirtualSwitchDto[];
+  vnics: VirtualNicDto[];
+  packetHistory: PacketTraceRecord[];
+  metrics: NetworkMetrics;
 }
 
 // ---- P8 Virtualization Security Types --------------------------------------
@@ -610,7 +972,14 @@ export interface SecurityStatePayload {
 
 export interface ExperimentSummary {
   id: number;
+  ownerUserId?: number | null;
+  ownerEmail?: string;
+  ownerName?: string;
   name: string;
+  description?: string;
+  domain?: string;
+  engineVersion?: string;
+  versionNumber?: number;
   seed: number;
   scheduler: string;
   timestepUs: number;
@@ -626,7 +995,139 @@ export interface ExperimentSummary {
   };
   metrics: SimulationMetrics;
   createdAt: string;
+  executedAt?: string;
+  updatedAt?: string;
   state?: Snapshot;
+}
+
+export interface ExperimentRunRecord {
+  id: number;
+  experimentId: number;
+  ownerUserId: number | null;
+  runNumber: number;
+  engineVersion: string;
+  seed: number;
+  algorithm: string;
+  config: Record<string, unknown>;
+  workloads: Workload[];
+  metrics: Partial<SimulationMetrics>;
+  results: Record<string, unknown>;
+  status: string;
+  digest: string;
+  startedAt: string;
+  completedAt: string;
+}
+
+export interface ExperimentVersionRecord {
+  id: number;
+  experimentId: number;
+  ownerUserId: number | null;
+  versionNumber: number;
+  config: Record<string, unknown>;
+  workloads: Workload[];
+  notes: string;
+  createdAt: string;
+}
+
+export type UserRole = 'USER' | 'SUPER_ADMIN';
+export type UserStatus = 'ACTIVE' | 'SUSPENDED';
+
+export interface AuthUser {
+  id: number;
+  fullName: string;
+  email: string;
+  role: UserRole;
+  status: UserStatus;
+  emailVerified: boolean;
+  createdAt: string;
+  updatedAt?: string;
+  lastLoginAt?: string;
+  experimentCount?: number;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  user: AuthUser;
+  csrfToken: string;
+}
+
+export interface UserPreferences {
+  favouriteLabs: string[];
+  recentExperiments: number[];
+  updatedAt?: string;
+}
+
+export interface UserDashboardData {
+  stats: {
+    totalExperiments: number;
+    completedExperiments: number;
+    recordedExperiments: number;
+    totalRuns: number;
+    byDomain: Array<{ domain: string; count: number }>;
+  };
+  preferences: UserPreferences;
+  experiments: ExperimentSummary[];
+}
+
+export interface AdminAuditLogRecord {
+  id: number;
+  actorUserId: number | null;
+  targetUserId?: number | null;
+  actorEmail: string;
+  targetEmail: string;
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  ipAddress: string;
+  details?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface AdminOverviewData {
+  analytics: {
+    totalUsers: number;
+    activeUsers: number;
+    suspendedUsers: number;
+    totalExperiments: number;
+    totalRuns: number;
+    completedExperiments: number;
+    failedExperiments: number;
+    auditEventCount: number;
+    securityDeniedCount: number;
+    databaseSizeBytes: number;
+    domainUsage: Array<{ domain: string; count: number }>;
+  };
+  runtime: {
+    version: string;
+    schemaVersion: number;
+    activeWorkspaces: number;
+    activeWsConnections: number;
+    uptimeSeconds: number;
+  };
+  recentAuditLogs: AdminAuditLogRecord[];
+}
+
+export interface AdminFeedbackRecord {
+  id: number;
+  userId: number;
+  category: string;
+  domain: string;
+  title: string;
+  description: string;
+  repro: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface AdminSystemHealth {
+  version: string;
+  schemaVersion: number;
+  databasePath: string;
+  databaseSizeBytes: number;
+  walMode: boolean;
+  activeWorkspaces: number;
+  activeWsConnections: number;
+  uptimeSeconds: number;
+  authRequired: boolean;
 }
 
 export interface ComparisonRun {
@@ -667,6 +1168,7 @@ export interface Health {
   database: string;
   disclaimer: string;
   modules: ModuleInfo[];
+  authRequired?: boolean;
 }
 
 export interface ApiErrorBody {

@@ -11,14 +11,19 @@ add_executable(virtusim_tests
   unit/vcpu_uniqueness_test.cpp
   unit/determinism_test.cpp
   unit/persistence_test.cpp
+  unit/auth_rbac_isolation_test.cpp
   unit/schedulers_test.cpp
   unit/context_switch_and_metrics_test.cpp
   unit/memory_test.cpp
   unit/migration_test.cpp
   unit/security_test.cpp
+  unit/phase3_cpu_vm_sched_test.cpp
+  unit/phase4_paging_memory_test.cpp
+  unit/phase5_migration_storage_network_test.cpp
   integration/api_controller_test.cpp
   integration/api_step2_test.cpp
   integration/api_p6_p7_p8_test.cpp
+  integration/api_all_domains_test.cpp
 )
 target_link_libraries(virtusim_tests PRIVATE virtusim_api virtusim_persistence vs_flags GTest::gtest_main)
 

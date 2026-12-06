@@ -15,8 +15,11 @@
 #include "simulation/EventBus.hpp"
 #include "simulation/MemoryManager.hpp"
 #include "simulation/MigrationManager.hpp"
+#include "simulation/NetworkManager.hpp"
+#include "simulation/PagingManager.hpp"
 #include "simulation/Scheduler.hpp"
 #include "simulation/SecurityManager.hpp"
+#include "simulation/StorageManager.hpp"
 #include "simulation/SimulationClock.hpp"
 
 namespace virtusim {
@@ -28,6 +31,30 @@ enum class SimRunState {
 };
 
 const char* toString(SimRunState s) noexcept;
+
+enum class HypervisorType {
+    Type1,
+    Type2,
+};
+
+enum class CpuVirtMode {
+    TrapAndEmulate,
+    BinaryTranslation,
+    HardwareAssisted,
+};
+
+const char* toString(HypervisorType t) noexcept;
+const char* toString(CpuVirtMode m) noexcept;
+
+struct CpuVirtTelemetry {
+    HypervisorType hypervisorType = HypervisorType::Type1;
+    CpuVirtMode mode = CpuVirtMode::HardwareAssisted;
+    std::uint64_t vmEntries = 0;
+    std::uint64_t vmExits = 0;
+    std::uint64_t ringTraps = 0;
+    std::uint64_t translatedBlocks = 0;
+    std::string lastTrapInstruction;
+};
 
 enum class ContextSwitchReason {
     QuantumExpired,
@@ -118,6 +145,7 @@ struct SimulationMetrics {
     std::uint32_t completedWorkloads = 0;
     std::uint32_t runningWorkloads = 0;
     std::uint32_t readyWorkloads = 0;
+    std::uint32_t blockedWorkloads = 0;
     std::uint32_t pendingWorkloads = 0;
     std::uint32_t totalWorkloads = 0;
     double avgWaitingTicks = 0.0;
@@ -129,6 +157,7 @@ struct SimulationMetrics {
     double throughputPerSec = 0.0;
     double throughputPer100Ticks = 0.0;
     double jainFairnessIndex = 1.0;
+    double loadBalanceImbalancePct = 0.0;
     std::vector<HostMetricsSummary> hosts;
     std::vector<CoreMetricsSummary> cores;
     std::vector<VcpuMetricsSummary> vcpus;
@@ -141,7 +170,7 @@ struct EngineConfig {
     HostLimits hostLimits{};
     VmLimits vmLimits{};
     WorkloadLimits workloadLimits{};
-    std::uint64_t rngBurstMinTicks = 3;   // Range used when a workload omits burstTicks.
+    std::uint64_t rngBurstMinTicks = 3;
     std::uint64_t rngBurstMaxTicks = 12;
     std::uint64_t maxTicksPerStep = 10000;
 };
@@ -166,18 +195,29 @@ struct CreateWorkloadRequest {
     Id vmId = 0;
     std::optional<Id> targetVcpuId;
     std::string name;
-    std::optional<std::uint64_t> burstTicks;  // nullopt -> drawn from the seeded RNG.
-    std::optional<Tick> arrivalTick;          // nullopt -> current tick.
+    std::optional<std::uint64_t> burstTicks;
+    std::optional<Tick> arrivalTick;
     int priority = 0;
     std::uint32_t weight = 100;
 };
 
+struct UpdateWorkloadRequest {
+    std::optional<Id> vmId;
+    std::optional<Id> targetVcpuId;
+    bool clearTargetVcpu = false;
+    std::optional<std::string> name;
+    std::optional<std::uint64_t> burstTicks;
+    std::optional<Tick> arrivalTick;
+    std::optional<int> priority;
+    std::optional<std::uint32_t> weight;
+};
+
 struct GenerateWorkloadsRequest {
-    std::optional<Id> vmId;                   // nullopt -> distribute across all running VMs.
-    std::uint32_t count = 4;                  // Number of workloads to generate [1..64].
+    std::optional<Id> vmId;
+    std::uint32_t count = 4;
     std::uint64_t minBurstTicks = 2;
     std::uint64_t maxBurstTicks = 10;
-    std::uint64_t arrivalSpreadTicks = 6;     // Offsets in [0, arrivalSpreadTicks] from current tick.
+    std::uint64_t arrivalSpreadTicks = 6;
     int minPriority = 0;
     int maxPriority = 10;
     std::string prefix = "gen";
@@ -186,7 +226,7 @@ struct GenerateWorkloadsRequest {
 struct StepResult {
     Tick fromTick = 0;
     Tick toTick = 0;
-    std::uint64_t firstSeq = 0;  // First event seq emitted by this step.
+    std::uint64_t firstSeq = 0;
     std::uint64_t lastSeq = 0;
 };
 
@@ -197,7 +237,6 @@ public:
     SimulationEngine& operator=(const SimulationEngine&) = delete;
 
     // ---- Simulation Lifecycle & Clock Commands ------------------------------
-    /// Clears all entities, restarts the clock, starts a new event epoch.
     void reset(std::optional<std::uint64_t> seed = std::nullopt,
                std::optional<SimTimeUs> timestepUs = std::nullopt);
     void startSimulation();
@@ -206,18 +245,27 @@ public:
     void stopSimulation();
     void setTimestepUs(SimTimeUs timestepUs);
 
-    // ---- Scheduler Configuration --------------------------------------------
+    // ---- CPU Virtualization & Scheduler Configuration -----------------------
     void setSchedulerConfig(SchedulerConfig cfg);
     const SchedulerConfig& schedulerConfig() const noexcept { return scheduler_->config(); }
+    void configureHypervisor(HypervisorType type, CpuVirtMode mode);
+    void simulateCpuTrap(Id vmId, const std::string& instruction);
+    const CpuVirtTelemetry& cpuVirtTelemetry() const noexcept { return cpuVirt_; }
+    const PhysicalCore& toggleCoreDisabled(Id coreId);
 
     // ---- Entity Commands ----------------------------------------------------
     const Host& createHost(const CreateHostRequest& req);
     const VirtualMachine& createVm(const CreateVmRequest& req);
     const VirtualMachine& startVm(Id vmId);
     const VirtualMachine& pauseVm(Id vmId);
+    const VirtualMachine& suspendVm(Id vmId);
     const VirtualMachine& resumeVm(Id vmId);
     const VirtualMachine& stopVm(Id vmId);
     void deleteVm(Id vmId);
+    const VmSnapshotRecord& snapshotVm(Id vmId, const std::string& label);
+    const VirtualMachine& restoreVmSnapshot(Id vmId, Id snapshotId);
+    const VirtualMachine& cloneVm(Id vmId, const std::string& newName, std::optional<Id> targetHostId = std::nullopt);
+    const VirtualMachine& resizeVm(Id vmId, std::uint32_t newRamMiB);
 
     const VirtualCpu& addVcpu(Id vmId, std::optional<int> priority = std::nullopt,
                               std::optional<std::uint32_t> weight = std::nullopt);
@@ -226,20 +274,33 @@ public:
                                     std::optional<std::vector<Id>> affinityCores = std::nullopt);
 
     const Workload& createWorkload(const CreateWorkloadRequest& req);
+    const Workload& updateWorkload(Id workloadId, const UpdateWorkloadRequest& req);
+    void deleteWorkload(Id workloadId);
+    std::uint32_t clearWorkloads();
     std::vector<Workload> generateWorkloads(const GenerateWorkloadsRequest& req);
+    const Workload& blockWorkload(Id workloadId, std::uint64_t waitTicks);
 
-    /// Advances the logical clock by `ticks` (1..maxTicksPerStep), one discrete tick at a time.
     StepResult step(std::uint64_t ticks = 1);
 
-    // ---- Memory Virtualization (P6), VM Migration (P7) & Security (P8) ------
+    // ---- Domain Subsystems --------------------------------------------------
     MemoryManager& memory() noexcept { return memory_; }
     const MemoryManager& memory() const noexcept { return memory_; }
+
+    PagingManager& paging() noexcept { return paging_; }
+    const PagingManager& paging() const noexcept { return paging_; }
 
     MigrationManager& migration() noexcept { return migration_; }
     const MigrationManager& migration() const noexcept { return migration_; }
 
+    StorageManager& storage() noexcept { return storage_; }
+    const StorageManager& storage() const noexcept { return storage_; }
+
+    NetworkManager& network() noexcept { return network_; }
+    const NetworkManager& network() const noexcept { return network_; }
+
     SecurityManager& security() noexcept { return security_; }
     const SecurityManager& security() const noexcept { return security_; }
+    void resetSecurity();
 
     const MigrationSession& startMigration(const MigrationConfig& cfg, bool runToCompletion);
     const MigrationSession& stepMigration(std::uint32_t steps = 1);
@@ -257,22 +318,18 @@ public:
     const HostManager& hosts() const noexcept { return hosts_; }
     const Hypervisor& hypervisor() const noexcept { return hypervisor_; }
     const WorkloadManager& workloads() const noexcept { return workloads_; }
+    const std::vector<VmSnapshotRecord>& vmSnapshots() const noexcept { return vmSnapshots_; }
     EventBus& events() noexcept { return bus_; }
     const EventBus& events() const noexcept { return bus_; }
     const std::vector<ContextSwitchRecord>& contextSwitches() const noexcept { return contextSwitches_; }
     const std::vector<CoreTimelineSegment>& timeline() const noexcept { return timeline_; }
     SimulationMetrics computeMetrics() const;
 
-    /// FNV-1a digest over the full entity state and retained event stream.
-    /// Two runs with identical seed + commands must produce identical digests.
     std::uint64_t stateDigest() const;
-
-    /// Throws SimError(InvariantViolation) if any consistency rule is broken.
-    /// Called automatically at the end of every tick.
     void checkInvariants() const;
 
 private:
-    friend struct EngineTestPeer;  // Lets unit tests corrupt state to prove invariants fire.
+    friend struct EngineTestPeer;
 
     void tickOnce();
     void admitArrivals(Tick now);
@@ -306,8 +363,14 @@ private:
     Hypervisor hypervisor_;
     WorkloadManager workloads_;
     MemoryManager memory_;
+    PagingManager paging_;
     MigrationManager migration_;
+    StorageManager storage_;
+    NetworkManager network_;
     SecurityManager security_;
+    CpuVirtTelemetry cpuVirt_{};
+    std::vector<VmSnapshotRecord> vmSnapshots_;
+    Id nextSnapshotId_ = 1;
     std::vector<ContextSwitchRecord> contextSwitches_;
     std::vector<CoreTimelineSegment> timeline_;
 };

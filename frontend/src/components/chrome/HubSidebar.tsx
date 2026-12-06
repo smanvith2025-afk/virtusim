@@ -6,12 +6,17 @@ import {
   FlaskConical,
   Home,
   Layers,
+  Moon,
   RotateCcw,
   Settings,
+  Sun,
+  X,
 } from 'lucide-react';
 import { navigate, useLocation } from '../../app/router';
 import { VirtusimCubeLogo } from '../sequence/LaunchSequence';
+import { authStore, useAuth } from '../../state/authStore';
 import { useEngine } from '../../state/engineStore';
+import { toggleThemeMode, useThemeMode } from '../../theme/themeMode';
 
 export type HubNavId = 'home' | 'labs' | 'experiments' | 'analytics' | 'docs' | 'settings';
 
@@ -27,13 +32,19 @@ const HUB_ITEMS: { id: HubNavId; label: string; path: string; icon: typeof Home 
 export function HubSidebar({
   activeId,
   onReplayIntro,
+  mobileOpen,
+  onCloseMobile,
 }: {
   activeId?: HubNavId;
   onReplayIntro: () => void;
+  mobileOpen?: boolean;
+  onCloseMobile?: () => void;
 }) {
   const { pathname } = useLocation();
   const link = useEngine((s) => s.link);
   const snap = useEngine((s) => s.snapshot);
+  const authUser = useAuth((s) => s.user);
+  const themeMode = useThemeMode();
 
   const resolvedActive: HubNavId =
     activeId ??
@@ -49,78 +60,187 @@ export function HubSidebar({
       ? 'settings'
       : 'home');
 
+  const handleNav = (path: string) => {
+    onCloseMobile?.();
+    navigate(path);
+  };
+
   return (
-    <aside className="hub-sidebar" aria-label="Main Navigation">
-      <div
-        className="hub-sidebar-brand"
-        onClick={() => navigate('/')}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') navigate('/');
-        }}
-      >
-        <div className="hub-sidebar-logo-box">
-          <VirtusimCubeLogo size={28} />
-        </div>
-        <div className="hub-sidebar-brand-copy">
-          <span className="hub-sidebar-brand-text">VIRTUSIM</span>
-          <span className="hub-sidebar-brand-sub">VIRTUALIZATION LAB</span>
-        </div>
-      </div>
-
-      <div className="hub-sidebar-section-label">PLATFORM NAVIGATION</div>
-
-      <nav className="hub-sidebar-nav">
-        {HUB_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const isActive = resolvedActive === item.id;
-          return (
+    <>
+      {mobileOpen && (
+        <div
+          className="hub-sidebar-backdrop open"
+          onClick={onCloseMobile}
+          aria-hidden
+        />
+      )}
+      <aside className={`hub-sidebar ${mobileOpen ? 'mobile-open' : ''}`} aria-label="Main Navigation">
+        <div className="hub-sidebar-brand-row">
+          <div
+            className="hub-sidebar-brand"
+            onClick={() => handleNav('/')}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') handleNav('/');
+            }}
+          >
+            <div className="hub-sidebar-logo-box">
+              <VirtusimCubeLogo size={26} />
+            </div>
+            <div className="hub-sidebar-brand-copy">
+              <span className="hub-sidebar-brand-text">VIRTUSIM</span>
+              <span className="hub-sidebar-brand-sub">VIRTUALIZATION LAB</span>
+            </div>
+          </div>
+          {onCloseMobile && (
             <button
-              key={item.id}
               type="button"
-              className={`hub-nav-item ${isActive ? 'active' : ''}`}
-              onClick={() => navigate(item.path)}
-              aria-current={isActive ? 'page' : undefined}
+              className="hub-mobile-close-btn"
+              onClick={onCloseMobile}
+              aria-label="Close navigation"
             >
-              {isActive && (
-                <motion.span
-                  layoutId="hub-nav-active-pill"
-                  className="hub-nav-active-bg"
-                  transition={{ type: 'spring', stiffness: 380, damping: 32 }}
-                />
-              )}
-              <span className="hub-nav-icon-wrap">
-                <Icon size={16} strokeWidth={1.9} />
-              </span>
-              <span className="hub-nav-label">{item.label}</span>
-              <ChevronRight
-                size={13}
-                className={`hub-nav-chevron ${isActive ? 'visible' : ''}`}
-              />
+              <X size={15} />
             </button>
-          );
-        })}
-      </nav>
-
-      <div className="hub-sidebar-footer">
-        <div className="hub-engine-status-card">
-          <div className="hub-engine-status">
-            <span
-              className={`hub-status-dot ${link === 'online' ? 'online' : 'connecting'}`}
-            />
-            <span>ENGINE: {link.toUpperCase()}</span>
-          </div>
-          <div className="hub-engine-sub mono">
-            PURE SOFTWARE SIMULATION · TICK #{snap?.clock?.tick ?? 0}
-          </div>
+          )}
         </div>
 
-        <button type="button" className="hub-replay-btn" onClick={onReplayIntro}>
-          <RotateCcw size={13} />
-          <span>Replay Intro Sequence</span>
-        </button>
-      </div>
-    </aside>
+        <div className="hub-sidebar-section-label">PLATFORM NAVIGATION</div>
+
+        <nav className="hub-sidebar-nav">
+          {HUB_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const isActive = resolvedActive === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`hub-nav-item ${isActive ? 'active' : ''}`}
+                onClick={() => handleNav(item.path)}
+                aria-current={isActive ? 'page' : undefined}
+              >
+                {isActive && (
+                  <motion.span
+                    layoutId="hub-nav-active-pill"
+                    className="hub-nav-active-bg"
+                    transition={{ type: 'spring', stiffness: 380, damping: 32 }}
+                  />
+                )}
+                <span className="hub-nav-icon-wrap">
+                  <Icon size={16} strokeWidth={1.85} />
+                </span>
+                <span className="hub-nav-label">{item.label}</span>
+                <ChevronRight
+                  size={13}
+                  className={`hub-nav-chevron ${isActive ? 'visible' : ''}`}
+                />
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="hub-sidebar-footer">
+          <div className="hub-engine-status-card">
+            <div className="hub-engine-status">
+              <span
+                className={`hub-status-dot ${link === 'online' ? 'online' : 'connecting'}`}
+              />
+              <span>ENGINE: {link.toUpperCase()}</span>
+            </div>
+            <div className="hub-engine-sub mono">
+              SIMULATED C++17 · TICK #{snap?.clock?.tick ?? 0}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className="hub-replay-btn"
+            onClick={toggleThemeMode}
+            title={`Switch to ${themeMode === 'light' ? 'Charcoal Dark' : 'Warm Off-White Light'} workspace theme`}
+          >
+            {themeMode === 'light' ? <Moon size={13} /> : <Sun size={13} />}
+            <span>{themeMode === 'light' ? 'Dark Workspace' : 'Light Workspace'}</span>
+          </button>
+
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+            {authUser ? (
+              <>
+                <button
+                  type="button"
+                  className="btn-xs"
+                  onClick={() => {
+                    onCloseMobile?.();
+                    navigate('/dashboard');
+                  }}
+                >
+                  Dashboard
+                </button>
+                <button
+                  type="button"
+                  className="btn-xs"
+                  onClick={() => {
+                    onCloseMobile?.();
+                    navigate('/profile');
+                  }}
+                >
+                  Profile
+                </button>
+                {authUser.role === 'SUPER_ADMIN' && (
+                  <button
+                    type="button"
+                    className="btn-xs primary"
+                    onClick={() => {
+                      onCloseMobile?.();
+                      navigate('/admin');
+                    }}
+                  >
+                    Admin
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-xs"
+                  onClick={async () => {
+                    onCloseMobile?.();
+                    await authStore.logout();
+                    navigate('/login');
+                  }}
+                >
+                  Sign Out
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn-xs primary"
+                  onClick={() => {
+                    onCloseMobile?.();
+                    navigate('/login');
+                  }}
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  className="btn-xs"
+                  onClick={() => {
+                    onCloseMobile?.();
+                    navigate('/signup');
+                  }}
+                >
+                  Sign Up
+                </button>
+              </>
+            )}
+          </div>
+
+          <button type="button" className="hub-replay-btn" onClick={() => { onCloseMobile?.(); onReplayIntro(); }}>
+            <RotateCcw size={13} />
+            <span>Replay Intro Sequence</span>
+          </button>
+        </div>
+      </aside>
+    </>
   );
 }

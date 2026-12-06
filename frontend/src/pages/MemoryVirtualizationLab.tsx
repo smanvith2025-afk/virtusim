@@ -1,16 +1,26 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame } from '@react-three/fiber';
-import { Html, Line, OrbitControls, PerspectiveCamera, RoundedBox } from '@react-three/drei';
+import { Line, OrbitControls, PerspectiveCamera, RoundedBox } from '@react-three/drei';
 import * as THREE from 'three';
 import { api, ApiError } from '../api/rest';
 import type {
   MemoryAccessType,
   MemoryExperimentReport,
   MemoryState,
+  PageTableDto,
   Snapshot,
   TranslationResult,
 } from '../api/types';
-import { ADAPTIVE_DPR, BoxEdge, dampScalar } from '../components/three/threeUtils';
+import { ADAPTIVE_DPR, BoxEdge, dampScalar, Html } from '../components/three/threeUtils';
+import {
+  ConceptSectionGrid,
+  EngineOfflineNotice,
+  InsightBanner,
+  LabPageHeader,
+  ParamHint,
+  type EduSectionTab,
+} from '../components/ui/LabScaffold';
+import { useEngine } from '../state/engineStore';
 
 interface Props {
   snapshot: Snapshot | null;
@@ -62,6 +72,12 @@ const MEMORY_EXPERIMENTS: Array<{ id: string; num: string; title: string; subtit
     title: 'TLB Capacity Comparison',
     subtitle: 'Benchmark 2 vs. 4 vs. 8 vs. 16 TLB slots on identical trace',
   },
+  {
+    id: 'huge_pages_vs_4kb',
+    num: 'EXP 08',
+    title: '4 KiB vs. 2 MiB Huge Pages',
+    subtitle: 'Collapse 32 KiB working set into 1 huge-page TLB entry & skip L1 walk',
+  },
 ];
 
 function fmtHex(val: number | null | undefined, digits = 8): string {
@@ -71,9 +87,11 @@ function fmtHex(val: number | null | undefined, digits = 8): string {
 
 function TranslationPipeline3D({
   memory,
+  activeVmPageTable,
   activeTranslation,
 }: {
   memory: MemoryState;
+  activeVmPageTable?: PageTableDto;
   activeTranslation: TranslationResult | null;
 }) {
   const pulseRef = useRef(0);
@@ -137,7 +155,10 @@ function TranslationPipeline3D({
   });
 
   const tlbSlots = memory.tlb.entries.slice(0, 8);
-  const guestEntries = memory.pageTables[0]?.guestEntries.slice(0, 8) ?? [];
+  const guestEntries =
+    activeVmPageTable?.guestEntries.slice(0, 8) ??
+    memory.pageTables[0]?.guestEntries.slice(0, 8) ??
+    [];
 
   return (
     <group>
@@ -167,11 +188,11 @@ function TranslationPipeline3D({
           <div className="vs-3d-tag vs-3d-tag-cyan">
             <div className="vs-3d-tag-title">1 · GVA (GUEST VIRTUAL)</div>
             <div className="vs-3d-tag-sub">
-              {activeTranslation ? fmtHex(activeTranslation.gva) : '0x00002348'}
+              {activeTranslation ? fmtHex(activeTranslation.gva) : 'READY'}
             </div>
             <div className="vs-3d-tag-meta">
-              VPN {activeTranslation ? fmtHex(activeTranslation.vpn, 5) : '0x00002'} · OFF{' '}
-              {activeTranslation ? fmtHex(activeTranslation.offset, 3) : '0x348'}
+              VPN {activeTranslation ? fmtHex(activeTranslation.vpn, 5) : '—'} · OFF{' '}
+              {activeTranslation ? fmtHex(activeTranslation.offset, 3) : '—'}
             </div>
           </div>
         </Html>
@@ -291,7 +312,7 @@ function TranslationPipeline3D({
                 ? `FAULT: ${activeTranslation?.faultReason ?? 'TRAP'}`
                 : activeTranslation?.hpa != null
                   ? fmtHex(activeTranslation.hpa)
-                  : '0x00104348'}
+                  : 'READY (SELECT GVA)'}
             </div>
             <div className="vs-3d-tag-meta">
               Latency: {activeTranslation ? `${activeTranslation.latencyNs} ns` : '—'}
@@ -316,57 +337,92 @@ export function MemoryVirtualizationLab({
   onError,
   onReplayTransition,
 }: Props) {
-  const memory: MemoryState = snapshot?.memory ?? {
-    simulated: true,
-    config: {
-      addressBits: 32,
-      pageSizeBytes: 4096,
-      pageTableLevels: 2,
-      tlbCapacity: 8,
-      tlbHitLatencyNs: 2,
-      pageWalkLevelLatencyNs: 18,
-      pageFaultPenaltyNs: 250,
-      autoAllocateOnFault: false,
-    },
-    offsetBits: 12,
-    vpnBits: 20,
-    tlb: { capacity: 8, occupancy: 0, entries: [] },
-    pageTables: [],
-    metrics: {
-      totalAccesses: 0,
-      tlbHits: 0,
-      tlbMisses: 0,
-      tlbHitRatio: 0,
-      tlbMissRatio: 0,
-      pageTableWalks: 0,
-      pageFaults: 0,
-      permissionFaults: 0,
-      eptViolations: 0,
-      tlbEvictions: 0,
-      tlbFlushes: 0,
-      totalLatencyNs: 0,
-      averageLatencyNs: 0,
-    },
-    history: [],
-    lastExperiment: null,
-  };
+  const link = useEngine((s) => s.link);
+  const memory: MemoryState | undefined = snapshot?.memory;
 
   const [vmId, setVmId] = useState<number>(1);
+  const [activeTab, setActiveTab] = useState<EduSectionTab>('lab');
   const [gvaInput, setGvaInput] = useState<string>('0x00002348');
   const [accessType, setAccessType] = useState<MemoryAccessType>('READ');
   const [selectedTranslation, setSelectedTranslation] = useState<TranslationResult | null>(null);
-  const [latestReport, setLatestReport] = useState<MemoryExperimentReport | null>(
-    memory.lastExperiment,
-  );
+  const [latestReport, setLatestReport] = useState<MemoryExperimentReport | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Page mapping editor state
+  // Page mapping editor state (Guest PTE + Independent EPT/SLAT permissions)
   const [mapVpn, setMapVpn] = useState<number>(12);
   const [mapGpfn, setMapGpfn] = useState<number>(28);
   const [mapHpfn, setMapHpfn] = useState<number>(280);
   const [mapValid, setMapValid] = useState<boolean>(true);
   const [mapEptValid, setMapEptValid] = useState<boolean>(true);
+  const [mapRead, setMapRead] = useState<boolean>(true);
   const [mapWrite, setMapWrite] = useState<boolean>(true);
+  const [mapExecute, setMapExecute] = useState<boolean>(false);
+  const [mapEptRead, setMapEptRead] = useState<boolean>(true);
+  const [mapEptWrite, setMapEptWrite] = useState<boolean>(true);
+  const [mapEptExecute, setMapEptExecute] = useState<boolean>(true);
+
+  // Batch GVA trace & validation
+  const [traceGvas, setTraceGvas] = useState<string>('0x00002348, 0x00003100, 0x00002348');
+  const [validationMsg, setValidationMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedTranslation(null);
+    setLatestReport(null);
+  }, [snapshot?.epoch]);
+
+  const vmOptions = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const vm of snapshot?.vms ?? []) {
+      map.set(vm.id, `VM #${vm.id} · ${vm.name} (${vm.ramMiB} MiB)`);
+    }
+    for (const pt of memory?.pageTables ?? []) {
+      if (!map.has(pt.vmId)) {
+        map.set(pt.vmId, `VM #${pt.vmId} (Page Table Context)`);
+      }
+    }
+    if (map.size === 0) {
+      map.set(1, 'VM #1 (Default Context)');
+    }
+    return Array.from(map.entries()).sort((a, b) => a[0] - b[0]);
+  }, [snapshot?.vms, memory?.pageTables]);
+
+  if (!snapshot || !memory) {
+    return (
+      <div className="vs-page-shell" style={{ overflowY: 'auto' }}>
+        <LabPageHeader
+          title="Memory Virtualization & 2D Address Translation"
+          code="LAB-02 // MMU & EPT"
+          subtitle="Explore GVA → Guest Page Table → GPA → Second-Level EPT/NPT → HPA translation, 2 MiB huge pages, LRU TLB caching, and selective TLB shootdowns."
+          badge={`ENGINE ${link.toUpperCase()}`}
+        />
+        <EngineOfflineNotice
+          link={link}
+          detail="Connect live engine to inspect 2D page tables, TLB slots, and MMU walk latencies"
+        />
+        <ConceptSectionGrid
+          items={[
+            {
+              badge: '01 // GUEST VIRTUAL',
+              title: 'GVA Decomposition & Guest Page Tables',
+              body: 'A Guest Virtual Address splits into level indices (L4..L1) plus a byte offset. Without a TLB hit, the guest MMU walks each page directory level to yield a Guest Physical Address (GPA).',
+            },
+            {
+              badge: '02 // SLAT / EPT',
+              title: 'Second-Level Translation (EPT / NPT)',
+              body: 'A guest page-table walk requires translating each guest intermediate pointer through Extended Page Tables (EPT) into a Host Physical Address (HPA) before host DRAM is touched.',
+            },
+            {
+              badge: '03 // SHOOTDOWNS',
+              title: 'TLB Shootdowns & Coherence',
+              body: 'Whenever VM migration, Copy-on-Write breaks, or page table edits unmap a GVPN, cached TLB entries must be invalidated so stale HPFNs are never reused.',
+            },
+          ]}
+        />
+      </div>
+    );
+  }
+
+  const effectiveVmId = vmOptions.some(([id]) => id === vmId) ? vmId : (vmOptions[0]?.[0] ?? 1);
 
   const activeTranslation: TranslationResult | null =
     selectedTranslation ??
@@ -384,14 +440,55 @@ export function MemoryVirtualizationLab({
     }
   };
 
-  const handleTranslate = () =>
-    runAction(async () => {
-      const parsed = Number.parseInt(gvaInput.trim(), gvaInput.trim().startsWith('0x') ? 16 : 10);
-      const gva = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0x2348;
-      const res = await api.translateAddress({ vmId, gva, accessType });
+  const presetGva = (vpn: number, off: number) =>
+    fmtHex(vpn * memory.config.pageSizeBytes + (off % Math.max(1, memory.config.pageSizeBytes)));
+
+  const parseGvaToken = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const val = /^0x/i.test(trimmed) ? Number.parseInt(trimmed, 16) : Number.parseInt(trimmed, 10);
+    return Number.isFinite(val) && val >= 0 ? val : null;
+  };
+
+  const handleTranslate = () => {
+    const gva = parseGvaToken(gvaInput);
+    if (gva === null) {
+      setValidationMsg('Enter a valid non-negative decimal or hex GVA (e.g. 0x00002348 or 9032).');
+      return;
+    }
+    setValidationMsg(null);
+    return runAction(async () => {
+      const res = await api.translateAddress({ vmId: effectiveVmId, gva, accessType });
       setSelectedTranslation(res.translation);
       onSnapshot(res.state);
     });
+  };
+
+  const handleRunTrace = () => {
+    const tokens = traceGvas
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (tokens.length === 0 || tokens.length > 128) {
+      setValidationMsg('Provide 1 to 128 comma-separated GVAs (hex or decimal).');
+      return;
+    }
+    const parsed: Array<{ gva: number; accessType: MemoryAccessType }> = [];
+    for (const tok of tokens) {
+      const val = parseGvaToken(tok);
+      if (val === null) {
+        setValidationMsg(`Invalid GVA token '${tok}' in sequence.`);
+        return;
+      }
+      parsed.push({ gva: val, accessType });
+    }
+    setValidationMsg(null);
+    return runAction(async () => {
+      const res = await api.runMemoryTrace({ vmId: effectiveVmId, accesses: parsed });
+      if (res.trace.length > 0) setSelectedTranslation(res.trace[res.trace.length - 1] ?? null);
+      onSnapshot(res.state);
+    });
+  };
 
   const handleExperiment = (expId: string) =>
     runAction(async () => {
@@ -413,87 +510,281 @@ export function MemoryVirtualizationLab({
       onSnapshot(res.state);
     });
 
-  const handleMapPage = () =>
-    runAction(async () => {
+  const handleMapPage = () => {
+    if (!Number.isInteger(mapVpn) || mapVpn < 0 || !Number.isInteger(mapGpfn) || mapGpfn < 0 || !Number.isInteger(mapHpfn) || mapHpfn < 0) {
+      setValidationMsg('VPN, GPFN, and HPFN must be non-negative integers.');
+      return;
+    }
+    setValidationMsg(null);
+    return runAction(async () => {
       const res = await api.mapMemoryPage({
-        vmId,
+        vmId: effectiveVmId,
         vpn: mapVpn,
         gpfn: mapGpfn,
         hpfn: mapHpfn,
         guestValid: mapValid,
         eptValid: mapEptValid,
-        read: true,
+        read: mapRead,
         write: mapWrite,
-        execute: false,
+        execute: mapExecute,
+        eptRead: mapEptRead,
+        eptWrite: mapEptWrite,
+        eptExecute: mapEptExecute,
       });
       onSnapshot(res.state);
     });
+  };
 
   const activeVmPageTable =
-    memory.pageTables.find((pt) => pt.vmId === vmId) ?? memory.pageTables[0];
+    memory.pageTables.find((pt) => pt.vmId === effectiveVmId) ?? memory.pageTables[0];
   const reportToShow = latestReport ?? memory.lastExperiment;
 
   return (
-    <div className="vs-page-shell" style={{ padding: '20px 26px', overflowY: 'auto' }}>
-      {/* Top Laboratory Header */}
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          gap: 16,
-          flexWrap: 'wrap',
-          marginBottom: 18,
-        }}
-      >
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 4 }}>
-            <span className="vs-pill vs-pill-cyan">P6 · MEMORY VIRTUALIZATION LAB</span>
-            <span className="vs-pill">SIMULATED 2D SLAT / EPT ENGINE</span>
-          </div>
-          <h1 style={{ margin: 0, fontSize: 24, fontWeight: 700, color: '#f8fafc' }}>
-            Memory Virtualization & Two-Dimensional Address Translation
-          </h1>
-          <p style={{ margin: '4px 0 0', fontSize: 13, color: '#94a3b8' }}>
-            Interactive Guest Virtual (GVA) → Guest Page Table → Guest Physical (GPA) → Second-Level
-            EPT/NPT → Host Physical (HPA) & LRU TLB Simulator
-          </p>
-        </div>
-
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-          {onReplayTransition && (
+    <div className="vs-page-shell" style={{ overflowY: 'auto' }}>
+      <LabPageHeader
+        title="Memory Virtualization & 2D Address Translation"
+        code="LAB-02 // MMU & EPT"
+        subtitle="Explore GVA → Guest Page Table → GPA → Second-Level EPT/NPT → HPA translation, 2 MiB huge pages, LRU TLB caching, and selective TLB shootdowns."
+        badge="SIMULATED MMU + SLAT"
+        showTabs
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        actions={
+          <>
+            {onReplayTransition && (
+              <button
+                type="button"
+                className="vs-btn vs-btn-ghost"
+                onClick={onReplayTransition}
+                title="Replay the Memory Virtualization Lab 3D cinematic intro"
+              >
+                Replay Lab Intro
+              </button>
+            )}
             <button
               type="button"
-              className="vs-btn vs-btn-ghost"
-              onClick={onReplayTransition}
-              title="Replay the Memory Virtualization Lab 3D cinematic intro"
+              className="vs-btn vs-btn-secondary"
+              disabled={busy}
+              onClick={() =>
+                runAction(async () => {
+                  const res = await api.flushTlb();
+                  onSnapshot(res.state);
+                })
+              }
             >
-              Replay Lab Intro
+              Flush TLB ({memory.tlb.occupancy}/{memory.tlb.capacity})
             </button>
-          )}
-          <button
-            type="button"
-            className="vs-btn vs-btn-secondary"
-            disabled={busy}
-            onClick={() =>
-              runAction(async () => {
-                const res = await api.flushTlb();
-                onSnapshot(res.state);
-              })
-            }
-          >
-            Flush TLB ({memory.tlb.occupancy}/{memory.tlb.capacity})
-          </button>
-          <button
-            type="button"
-            className="vs-btn vs-btn-secondary"
-            disabled={busy}
-            onClick={() => handleConfigChange({ reset: true })}
-          >
-            Reset Memory Lab
-          </button>
+            <button
+              type="button"
+              className="vs-btn vs-btn-secondary"
+              disabled={busy}
+              onClick={() => handleConfigChange({ reset: true })}
+            >
+              Reset Memory Lab
+            </button>
+          </>
+        }
+      />
+
+      {activeTab === 'concepts' ? (
+        <ConceptSectionGrid
+          title="Two-Dimensional Virtual Memory Translation"
+          subtitle="How Type-1/Type-2 hypervisors virtualize address spaces with nested page tables and TLB acceleration."
+          items={[
+            {
+              badge: '01 // GUEST VIRTUAL',
+              title: 'GVA Decomposition & Guest Page Tables',
+              body: 'A Guest Virtual Address splits into level indices (L4..L1) plus a byte offset. Without a TLB hit, the guest MMU walks each page directory level to yield a Guest Physical Address (GPA).',
+            },
+            {
+              badge: '02 // SLAT / EPT',
+              title: 'Second-Level Translation (EPT / NPT)',
+              body: 'A guest page-table walk requires translating each guest intermediate pointer through Extended Page Tables (EPT) into a Host Physical Address (HPA) before host DRAM is touched.',
+            },
+            {
+              badge: '03 // HUGE PAGES',
+              title: '2 MiB Huge Pages & TLB Reach',
+              body: 'Increasing page size to 2 MiB widens the offset to 21 bits, skips the L1 leaf table walk, and covers 512x more contiguous RAM per TLB slot—slashing miss rates on large buffers.',
+            },
+            {
+              badge: '04 // SHOOTDOWNS',
+              title: 'TLB Shootdowns & Coherence',
+              body: 'Whenever VM migration, Copy-on-Write breaks, or page reclamation unmaps a GVPN, cached TLB entries must be selectively invalidated via a TLB shootdown so stale HPFNs are never reused.',
+            },
+          ]}
+        />
+      ) : activeTab === 'advanced' ? (
+        <div className="vs-stack">
+          <div className="vs-card" style={{ padding: 16 }}>
+            <div className="vs-card-header">
+              <div>
+                <div className="vs-card-title">MMU Hardware Timing &amp; Demand Paging Parameters</div>
+                <div className="vs-card-sub">
+                  Tune virtual address width, lookup latencies, demand allocation, and per-VM TLB invalidation
+                </div>
+              </div>
+              <button
+                type="button"
+                className="vs-btn vs-btn-secondary"
+                disabled={busy}
+                onClick={() =>
+                  runAction(async () => {
+                    const res = await api.flushTlb(effectiveVmId);
+                    onSnapshot(res.state);
+                  })
+                }
+              >
+                Flush VM #{effectiveVmId} TLB
+              </button>
+            </div>
+
+            <div className="vs-form-grid" style={{ marginTop: 10 }}>
+              <label className="vs-field">
+                Virtual Address Width (bits)
+                <select
+                  className="vs-input"
+                  value={memory.config.addressBits}
+                  onChange={(e) => handleConfigChange({ addressBits: Number(e.target.value) })}
+                >
+                  <option value={16}>16-bit (64 KiB Space)</option>
+                  <option value={24}>24-bit</option>
+                  <option value={32}>32-bit</option>
+                  <option value={36}>36-bit</option>
+                  <option value={48}>48-bit Canonical</option>
+                </select>
+              </label>
+
+              <label className="vs-field">
+                TLB Hit Latency (ns)
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  className="vs-input"
+                  value={memory.config.tlbHitLatencyNs}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (v >= 1 && v <= 50) handleConfigChange({ tlbHitLatencyNs: v });
+                  }}
+                />
+              </label>
+
+              <label className="vs-field">
+                Walk Latency / Level (ns)
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  className="vs-input"
+                  value={memory.config.pageWalkLevelLatencyNs}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (v >= 1 && v <= 200) handleConfigChange({ pageWalkLevelLatencyNs: v });
+                  }}
+                />
+              </label>
+
+              <label className="vs-field">
+                Page Fault Trap Penalty (ns)
+                <input
+                  type="number"
+                  min={10}
+                  max={5000}
+                  step={10}
+                  className="vs-input"
+                  value={memory.config.pageFaultPenaltyNs}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (v >= 10 && v <= 5000) handleConfigChange({ pageFaultPenaltyNs: v });
+                  }}
+                />
+              </label>
+
+              <label className="vs-field" style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 18 }}>
+                <input
+                  type="checkbox"
+                  checked={memory.config.autoAllocateOnFault}
+                  onChange={(e) => handleConfigChange({ autoAllocateOnFault: e.target.checked })}
+                />
+                Auto-Allocate on Page Fault (Demand Paging)
+              </label>
+            </div>
+          </div>
+
+          <div className="vs-card" style={{ padding: 16 }}>
+            <div className="vs-card-header">
+              <div>
+                <div className="vs-card-title">Complete Translation Walk Audit Log</div>
+                <div className="vs-card-sub">
+                  Latest {memory.history.length} deterministic GVA → GPA → HPA lookups (click a row to inspect in 3D)
+                </div>
+              </div>
+              <span className="vs-pill vs-pill-cyan">{memory.history.length} RECORDS</span>
+            </div>
+            <div className="table-scroll">
+              <table className="vs-table" style={{ width: '100%', fontSize: 12 }}>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>VM</th>
+                    <th>Access</th>
+                    <th>GVA</th>
+                    <th>VPN</th>
+                    <th>Outcome</th>
+                    <th>HPA</th>
+                    <th>Latency</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {memory.history.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} style={{ textAlign: 'center', color: 'var(--text-faint)' }}>
+                        No address translations recorded yet in this epoch.
+                      </td>
+                    </tr>
+                  ) : (
+                    memory.history
+                      .slice()
+                      .reverse()
+                      .map((tr) => (
+                        <tr
+                          key={tr.id}
+                          style={{ cursor: 'pointer' }}
+                          onClick={() => {
+                            setSelectedTranslation(tr);
+                            setActiveTab('lab');
+                          }}
+                        >
+                          <td className="mono">#{tr.id}</td>
+                          <td className="mono">VM {tr.vmId}</td>
+                          <td>{tr.accessType}</td>
+                          <td className="mono">{fmtHex(tr.gva)}</td>
+                          <td className="mono">{fmtHex(tr.vpn, 5)}</td>
+                          <td>
+                            <span
+                              className={`vs-pill ${
+                                tr.pageFault
+                                  ? 'vs-pill-rose'
+                                  : tr.tlbHit
+                                    ? 'vs-pill-emerald'
+                                    : 'vs-pill-cyan'
+                              }`}
+                            >
+                              {tr.pageFault ? tr.faultReason || 'FAULT' : tr.tlbHit ? 'TLB HIT' : 'PT WALK'}
+                            </span>
+                          </td>
+                          <td className="mono">{tr.hpa != null ? fmtHex(tr.hpa) : '—'}</td>
+                          <td className="mono">{tr.latencyNs} ns</td>
+                        </tr>
+                      ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
-      </div>
+      ) : (
+      <>
 
       {/* KPI Summary Strip */}
       <div
@@ -534,10 +825,10 @@ export function MemoryVirtualizationLab({
           </div>
         </div>
         <div className="vs-card" style={{ padding: '12px 16px' }}>
-          <div className="vs-kpi-label">PAGE FAULTS & TRAPS</div>
+          <div className="vs-kpi-label">PAGE FAULTS &amp; TRAPS</div>
           <div
             className="vs-kpi-value"
-            style={{ color: memory.metrics.pageFaults > 0 ? '#f43f5e' : '#e2e8f0' }}
+            style={{ color: memory.metrics.pageFaults > 0 ? 'var(--st-overloaded)' : 'var(--text)' }}
           >
             {memory.metrics.pageFaults}
           </div>
@@ -546,94 +837,88 @@ export function MemoryVirtualizationLab({
           </div>
         </div>
         <div className="vs-card" style={{ padding: '12px 16px' }}>
-          <div className="vs-kpi-label">LRU EVICTIONS</div>
-          <div className="vs-kpi-value" style={{ color: '#a855f7' }}>
-            {memory.metrics.tlbEvictions}
+          <div className="vs-kpi-label">EVICTIONS &amp; SHOOTDOWNS</div>
+          <div className="vs-kpi-value" style={{ color: 'var(--brand)' }}>
+            {memory.metrics.tlbEvictions} / {memory.metrics.tlbShootdowns ?? 0}
           </div>
           <div className="vs-kpi-sub">
-            TLB Occupancy: {memory.tlb.occupancy}/{memory.tlb.capacity} slots
+            TLB {memory.tlb.occupancy}/{memory.tlb.capacity} · {memory.metrics.hugePageHits ?? 0} huge hits
           </div>
         </div>
       </div>
 
-      {/* Main Grid: 3D Translation Pipeline + Address Translator & Experiments */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'minmax(0, 1.55fr) minmax(360px, 1fr)',
-          gap: 18,
-          marginBottom: 18,
-        }}
-      >
-        {/* Left: 3D Interactive Address Translation Canvas + Decomposition */}
-        <div className="vs-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div>
-              <div style={{ fontSize: 13, fontWeight: 700, color: '#e2e8f0' }}>
+      {/* Main Grid: Unboxed 3D Translation Pipeline + Address Translator & Experiments */}
+      <div className="vs-lab-stage-grid" style={{ marginBottom: 20 }}>
+        {/* Left: Unboxed 3D Address Translation Viewport + Decomposition */}
+        <div className="vs-stack">
+          <div className="vs-3d-viewport" style={{ height: 420 }}>
+            <div className="vs-3d-viewport-bar">
+              <span className="vs-3d-bar-pill">
                 3D TWO-DIMENSIONAL ADDRESS TRANSLATION PIPELINE (GVA → GPA → HPA)
-              </div>
-              <div style={{ fontSize: 11, color: '#94a3b8' }}>
-                Orbit/zoom camera · Green beam = TLB Hit · Cyan beam = Page Walk · Rose beam = Fault Trap
-              </div>
-            </div>
-            {activeTranslation && (
-              <span
-                className={`vs-pill ${
-                  activeTranslation.pageFault
-                    ? 'vs-pill-rose'
-                    : activeTranslation.tlbHit
-                      ? 'vs-pill-emerald'
-                      : 'vs-pill-cyan'
-                }`}
-              >
-                {activeTranslation.pageFault
-                  ? `PAGE FAULT (${activeTranslation.faultReason})`
-                  : activeTranslation.tlbHit
-                    ? `TLB HIT · ${activeTranslation.latencyNs} ns`
-                    : `TLB MISS · WALK ${activeTranslation.latencyNs} ns`}
               </span>
-            )}
-          </div>
-
-          <div
-            style={{
-              height: 350,
-              borderRadius: 12,
-              overflow: 'hidden',
-              border: '1px solid rgba(56, 189, 248, 0.22)',
-              background: 'radial-gradient(circle at 50% 35%, #0c192e 0%, #050a14 100%)',
-            }}
-          >
+              {activeTranslation && (
+                <span
+                  className={`vs-pill ${
+                    activeTranslation.pageFault
+                      ? 'vs-pill-rose'
+                      : activeTranslation.tlbHit
+                        ? 'vs-pill-emerald'
+                        : 'vs-pill-cyan'
+                  }`}
+                >
+                  {activeTranslation.pageFault
+                    ? `PAGE FAULT (${activeTranslation.faultReason})`
+                    : activeTranslation.tlbHit
+                      ? `TLB HIT · ${activeTranslation.latencyNs} ns`
+                      : `TLB MISS · WALK ${activeTranslation.latencyNs} ns`}
+                </span>
+              )}
+            </div>
             <Canvas dpr={ADAPTIVE_DPR}>
-              <TranslationPipeline3D memory={memory} activeTranslation={activeTranslation} />
+              <TranslationPipeline3D
+                memory={memory}
+                activeVmPageTable={activeVmPageTable}
+                activeTranslation={activeTranslation}
+              />
             </Canvas>
           </div>
 
           {/* Virtual Address Decomposition & Step-by-Step Walk Inspector */}
           {activeTranslation && (
-            <div
-              style={{
-                background: 'rgba(15, 23, 42, 0.78)',
-                border: '1px solid rgba(148, 163, 184, 0.18)',
-                borderRadius: 10,
-                padding: 12,
-              }}
-            >
+            <>
+              <InsightBanner
+                title="Translation Outcome & Architectural Diagnosis"
+                tone={activeTranslation.pageFault ? 'warn' : activeTranslation.tlbHit ? 'good' : 'info'}
+                badges={[
+                  `${activeTranslation.latencyNs} ns`,
+                  activeTranslation.tlbHit ? 'TLB HIT' : activeTranslation.eptViolation ? 'EPT VIOLATION' : activeTranslation.pageFault ? '#PF TRAP' : '2D PT WALK',
+                ]}
+                summary={
+                  activeTranslation.pageFault
+                    ? `${activeTranslation.faultReason} — Translation stopped before resolving Host Physical Address. Edit Guest PTE or EPT permissions below to repair mapping, or enable Auto-Allocate on Page Fault in Advanced.`
+                    : activeTranslation.tlbHit
+                      ? `Cached GVPN ${fmtHex(activeTranslation.vpn, 5)} resolved directly in TLB slot #${activeTranslation.tlbSlot} in ${activeTranslation.latencyNs} ns, bypassing all ${memory.config.pageTableLevels} guest levels + EPT walk.`
+                      : `TLB miss triggered a ${memory.config.pageTableLevels}-level Guest Page Table walk + Second-Level EPT lookup (${activeTranslation.latencyNs} ns) and populated TLB slot #${activeTranslation.tlbSlot ?? 0}.`
+                }
+              />
+              <div className="vs-card">
               <div
                 style={{
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 6,
                   marginBottom: 8,
                   fontSize: 12,
-                  color: '#cbd5e1',
+                  color: 'var(--text-dim)',
                 }}
               >
                 <span>
-                  <strong>Active Translation #{activeTranslation.id}</strong> · VM {activeTranslation.vmId} ·{' '}
+                  <strong style={{ color: 'var(--text)' }}>Active Translation #{activeTranslation.id}</strong> · VM {activeTranslation.vmId} ·{' '}
                   {activeTranslation.accessType} {fmtHex(activeTranslation.gva)}
                 </span>
-                <span style={{ color: '#38bdf8', fontFamily: 'monospace' }}>
+                <span style={{ color: 'var(--cyan)', fontFamily: 'monospace' }}>
                   VPN={fmtHex(activeTranslation.vpn, 5)} [
                   {activeTranslation.vpnLevelIndices.map((idx, i) => `L${activeTranslation.vpnLevelIndices.length - i}:${idx}`).join(' | ')}
                   ] · Offset={fmtHex(activeTranslation.offset, 3)} ({memory.offsetBits}b)
@@ -651,50 +936,54 @@ export function MemoryVirtualizationLab({
                       borderRadius: 6,
                       background: step.success
                         ? 'rgba(14, 165, 233, 0.09)'
-                        : 'rgba(244, 63, 94, 0.15)',
-                      borderLeft: `3px solid ${step.success ? '#38bdf8' : '#f43f5e'}`,
+                        : 'rgba(244, 63, 94, 0.12)',
+                      borderLeft: `3px solid ${step.success ? 'var(--cyan)' : 'var(--st-overloaded)'}`,
                       fontSize: 12,
                     }}
                   >
                     <div>
-                      <strong style={{ color: step.success ? '#38bdf8' : '#fda4af', marginRight: 8 }}>
+                      <strong style={{ color: step.success ? 'var(--cyan)' : 'var(--st-overloaded)', marginRight: 8 }}>
                         [{step.stage}]
                       </strong>
-                      <span style={{ color: '#e2e8f0' }}>{step.description}</span>
+                      <span style={{ color: 'var(--text)' }}>{step.description}</span>
                     </div>
-                    <span style={{ fontFamily: 'monospace', color: '#94a3b8', marginLeft: 12 }}>
+                    <span style={{ fontFamily: 'monospace', color: 'var(--text-dim)', marginLeft: 12 }}>
                       +{step.latencyNs} ns
                     </span>
                   </div>
                 ))}
               </div>
             </div>
+            </>
           )}
         </div>
 
-        {/* Right: Manual Address Translator, Architecture Config & 7 Interactive Experiments */}
+        {/* Right: Manual Address Translator, Architecture Config & 8 Interactive Experiments */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           {/* Manual Address Translation Controls */}
           <div className="vs-card" style={{ padding: 16 }}>
-            <div style={{ fontSize: 13, fontWeight: 700, color: '#e2e8f0', marginBottom: 10 }}>
-              MANUAL ADDRESS TRANSLATOR & MMU CONFIGURATION
+            <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)', marginBottom: 10 }}>
+              MANUAL ADDRESS TRANSLATOR &amp; MMU CONFIGURATION
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.4fr 1fr', gap: 10, marginBottom: 10 }}>
-              <label style={{ fontSize: 11, color: '#94a3b8' }}>
+              <label style={{ fontSize: 11, color: 'var(--text-dim)' }}>
                 Target VM
                 <select
                   className="vs-input"
-                  value={vmId}
+                  value={effectiveVmId}
                   onChange={(e) => setVmId(Number(e.target.value))}
                   style={{ width: '100%', marginTop: 4 }}
                 >
-                  <option value={1}>VM 1 (Default)</option>
-                  <option value={2}>VM 2 (Secondary)</option>
+                  {vmOptions.map(([id, label]) => (
+                    <option key={id} value={id}>
+                      {label}
+                    </option>
+                  ))}
                 </select>
               </label>
 
-              <label style={{ fontSize: 11, color: '#94a3b8' }}>
+              <label style={{ fontSize: 11, color: 'var(--text-dim)' }}>
                 Guest Virtual Address (Hex/Dec)
                 <input
                   className="vs-input"
@@ -705,7 +994,7 @@ export function MemoryVirtualizationLab({
                 />
               </label>
 
-              <label style={{ fontSize: 11, color: '#94a3b8' }}>
+              <label style={{ fontSize: 11, color: 'var(--text-dim)' }}>
                 Access Operation
                 <select
                   className="vs-input"
@@ -733,7 +1022,7 @@ export function MemoryVirtualizationLab({
                 type="button"
                 className="vs-btn vs-btn-ghost"
                 disabled={busy}
-                onClick={() => setGvaInput('0x00002348')}
+                onClick={() => setGvaInput(presetGva(0x02, 0x348))}
               >
                 VPN 0x02 (Valid RW)
               </button>
@@ -742,7 +1031,7 @@ export function MemoryVirtualizationLab({
                 className="vs-btn vs-btn-ghost"
                 disabled={busy}
                 onClick={() => {
-                  setGvaInput('0x00009100');
+                  setGvaInput(presetGva(0x09, 0x100));
                   setAccessType('WRITE');
                 }}
               >
@@ -752,7 +1041,7 @@ export function MemoryVirtualizationLab({
                 type="button"
                 className="vs-btn vs-btn-ghost"
                 disabled={busy}
-                onClick={() => setGvaInput('0x0000A200')}
+                onClick={() => setGvaInput(presetGva(0x0a, 0x200))}
               >
                 VPN 0x0A (Not Present)
               </button>
@@ -760,9 +1049,42 @@ export function MemoryVirtualizationLab({
                 type="button"
                 className="vs-btn vs-btn-ghost"
                 disabled={busy}
-                onClick={() => setGvaInput('0x0000B300')}
+                onClick={() => setGvaInput(presetGva(0x0b, 0x300))}
               >
                 VPN 0x0B (EPT Fault)
+              </button>
+            </div>
+
+            {validationMsg && (
+              <div className="err" style={{ marginBottom: 10 }}>
+                <strong>VALIDATION:</strong>
+                <span>{validationMsg}</span>
+                <button type="button" onClick={() => setValidationMsg(null)}>Dismiss</button>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: 8, alignItems: 'end', marginBottom: 12 }}>
+              <label style={{ fontSize: 11, color: 'var(--text-dim)', flex: 1 }}>
+                <ParamHint
+                  label="Custom GVA Sequence Trace"
+                  unit="hex/dec CSV"
+                  hint="Execute up to 128 sequential GVA lookups to test TLB hits, LRU evictions, and fault handling"
+                />
+                <input
+                  className="vs-input mono"
+                  value={traceGvas}
+                  onChange={(e) => setTraceGvas(e.target.value)}
+                  placeholder="0x00002348, 0x00003100, 0x00002348"
+                  style={{ width: '100%', marginTop: 4 }}
+                />
+              </label>
+              <button
+                type="button"
+                className="vs-btn vs-btn-secondary"
+                disabled={busy}
+                onClick={handleRunTrace}
+              >
+                Run GVA Trace
               </button>
             </div>
 
@@ -770,28 +1092,50 @@ export function MemoryVirtualizationLab({
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(3, 1fr)',
+                gridTemplateColumns: 'repeat(4, 1fr)',
                 gap: 10,
                 paddingTop: 10,
-                borderTop: '1px solid rgba(148, 163, 184, 0.14)',
+                borderTop: '1px solid var(--line)',
               }}
             >
-              <label style={{ fontSize: 11, color: '#94a3b8' }}>
-                Page Size
+              <label style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+                <ParamHint label="Page Size" hint="Bytes per page (determines offset width & 2 MiB huge-page leaf)" />
                 <select
                   className="vs-input"
                   value={memory.config.pageSizeBytes}
-                  onChange={(e) => handleConfigChange({ pageSizeBytes: Number(e.target.value) })}
+                  onChange={(e) =>
+                    handleConfigChange({
+                      pageSizeBytes: Number(e.target.value),
+                      hugePagesEnabled: Number(e.target.value) === 2097152,
+                    })
+                  }
                   style={{ width: '100%', marginTop: 4 }}
                 >
                   <option value={4096}>4 KiB (12-bit offset)</option>
                   <option value={16384}>16 KiB (14-bit offset)</option>
                   <option value={65536}>64 KiB (16-bit offset)</option>
+                  <option value={2097152}>2 MiB (21-bit Huge Page)</option>
                 </select>
               </label>
 
-              <label style={{ fontSize: 11, color: '#94a3b8' }}>
-                Page Table Levels
+              <label style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+                <ParamHint label="Address Bits" unit="16–48b" hint="Guest virtual address width in bits" />
+                <select
+                  className="vs-input"
+                  value={memory.config.addressBits}
+                  onChange={(e) => handleConfigChange({ addressBits: Number(e.target.value) })}
+                  style={{ width: '100%', marginTop: 4 }}
+                >
+                  <option value={16}>16-bit</option>
+                  <option value={24}>24-bit</option>
+                  <option value={32}>32-bit</option>
+                  <option value={36}>36-bit</option>
+                  <option value={48}>48-bit</option>
+                </select>
+              </label>
+
+              <label style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+                <ParamHint label="Page Table Levels" unit="1–4" hint="Nested hierarchy depth walked on every TLB miss" />
                 <select
                   className="vs-input"
                   value={memory.config.pageTableLevels}
@@ -805,27 +1149,40 @@ export function MemoryVirtualizationLab({
                 </select>
               </label>
 
-              <label style={{ fontSize: 11, color: '#94a3b8' }}>
-                TLB Capacity (LRU)
-                <select
-                  className="vs-input"
-                  value={memory.config.tlbCapacity}
-                  onChange={(e) => handleConfigChange({ tlbCapacity: Number(e.target.value) })}
-                  style={{ width: '100%', marginTop: 4 }}
-                >
-                  <option value={2}>2 Slots</option>
-                  <option value={4}>4 Slots</option>
-                  <option value={8}>8 Slots</option>
-                  <option value={16}>16 Slots</option>
-                </select>
+              <label style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+                <ParamHint label="TLB Capacity" unit="1–64 slots" hint="Number of LRU-managed TLB slots in MMU [1..64]" />
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 4 }}>
+                  <input
+                    type="range"
+                    min={1}
+                    max={64}
+                    aria-label="TLB Capacity slider"
+                    value={memory.config.tlbCapacity}
+                    onChange={(e) => handleConfigChange({ tlbCapacity: Number(e.target.value) })}
+                    style={{ flex: 1 }}
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={64}
+                    aria-label="TLB Capacity slots"
+                    className="vs-input mono"
+                    value={memory.config.tlbCapacity}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (v >= 1 && v <= 64) handleConfigChange({ tlbCapacity: v });
+                    }}
+                    style={{ width: 54 }}
+                  />
+                </div>
               </label>
             </div>
           </div>
 
-          {/* 7 Built-in Interactive Memory Virtualization Experiments */}
+          {/* 8 Built-in Interactive Memory Virtualization Experiments */}
           <div className="vs-card" style={{ padding: 16 }}>
-            <div style={{ fontSize: 13, fontWeight: 700, color: '#e2e8f0', marginBottom: 10 }}>
-              7 DETERMINISTIC MEMORY VIRTUALIZATION EXPERIMENTS
+            <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)', marginBottom: 10 }}>
+              8 DETERMINISTIC MEMORY VIRTUALIZATION EXPERIMENTS
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {MEMORY_EXPERIMENTS.map((exp) => {
@@ -844,21 +1201,21 @@ export function MemoryVirtualizationLab({
                       padding: '9px 12px',
                       borderRadius: 8,
                       border: isSelected
-                        ? '1px solid #38bdf8'
-                        : '1px solid rgba(148, 163, 184, 0.16)',
+                        ? '1px solid var(--brand)'
+                        : '1px solid var(--line)',
                       background: isSelected
-                        ? 'rgba(56, 189, 248, 0.14)'
-                        : 'rgba(15, 23, 42, 0.65)',
-                      color: '#f8fafc',
+                        ? 'rgba(109, 40, 217, 0.1)'
+                        : 'var(--panel-2)',
+                      color: 'var(--text)',
                       cursor: busy ? 'wait' : 'pointer',
                     }}
                   >
                     <div>
                       <div style={{ fontSize: 12, fontWeight: 700 }}>
-                        <span style={{ color: '#38bdf8', marginRight: 8 }}>{exp.num}</span>
+                        <span style={{ color: 'var(--cyan)', marginRight: 8 }}>{exp.num}</span>
                         {exp.title}
                       </div>
-                      <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                      <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
                         {exp.subtitle}
                       </div>
                     </div>
@@ -877,35 +1234,42 @@ export function MemoryVirtualizationLab({
                   background: 'rgba(16, 185, 129, 0.08)',
                   border: '1px solid rgba(16, 185, 129, 0.3)',
                   fontSize: 12,
-                  color: '#d1fae5',
+                  color: 'var(--text)',
                 }}
               >
                 <div style={{ fontWeight: 700, marginBottom: 4 }}>{reportToShow.title}</div>
-                <div style={{ color: '#a7f3d0', lineHeight: 1.45 }}>{reportToShow.summary}</div>
+                <div style={{ color: 'var(--text-dim)', lineHeight: 1.45 }}>{reportToShow.summary}</div>
                 {reportToShow.capacityComparison.length > 0 && (
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(4, 1fr)',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))',
                       gap: 8,
                       marginTop: 10,
                     }}
                   >
-                    {reportToShow.capacityComparison.map((pt) => (
+                    {reportToShow.capacityComparison.map((pt, idx) => (
                       <div
-                        key={pt.tlbCapacity}
+                        key={`${pt.tlbCapacity}-${idx}`}
                         style={{
                           padding: 8,
                           borderRadius: 6,
-                          background: 'rgba(15, 23, 42, 0.75)',
+                          background: 'var(--panel-2)',
+                          border: '1px solid var(--line)',
                           textAlign: 'center',
                         }}
                       >
-                        <div style={{ fontSize: 11, color: '#94a3b8' }}>{pt.tlbCapacity} Slots</div>
-                        <div style={{ fontSize: 15, fontWeight: 700, color: '#38bdf8' }}>
+                        <div style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+                          {reportToShow.experimentId === 'huge_pages_vs_4kb'
+                            ? idx === 0
+                              ? '4 KiB Pages'
+                              : '2 MiB Huge'
+                            : `${pt.tlbCapacity} Slots`}
+                        </div>
+                        <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--cyan)' }}>
                           {(pt.hitRatio * 100).toFixed(1)}%
                         </div>
-                        <div style={{ fontSize: 10, color: '#cbd5e1' }}>
+                        <div style={{ fontSize: 10, color: 'var(--text-dim)' }}>
                           {pt.avgLatencyNs.toFixed(1)} ns avg
                         </div>
                       </div>
@@ -928,7 +1292,7 @@ export function MemoryVirtualizationLab({
       >
         {/* TLB Slots Table */}
         <div className="vs-card" style={{ padding: 16 }}>
-          <div style={{ fontSize: 13, fontWeight: 700, color: '#e2e8f0', marginBottom: 10 }}>
+          <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)', marginBottom: 10 }}>
             TRANSLATION LOOKASIDE BUFFER (TLB) — DETERMINISTIC LRU SLOTS
           </div>
           <div style={{ overflowX: 'auto' }}>
@@ -979,8 +1343,8 @@ export function MemoryVirtualizationLab({
               marginBottom: 10,
             }}
           >
-            <div style={{ fontSize: 13, fontWeight: 700, color: '#e2e8f0' }}>
-              GUEST PAGE TABLE & SECOND-LEVEL EPT/NPT (VM {activeVmPageTable?.vmId ?? 1})
+            <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)' }}>
+              GUEST PAGE TABLE &amp; SECOND-LEVEL EPT/NPT (VM {activeVmPageTable?.vmId ?? 1})
             </div>
           </div>
 
@@ -993,10 +1357,10 @@ export function MemoryVirtualizationLab({
               flexWrap: 'wrap',
               marginBottom: 12,
               paddingBottom: 10,
-              borderBottom: '1px solid rgba(148, 163, 184, 0.14)',
+              borderBottom: '1px solid var(--line)',
             }}
           >
-            <label style={{ fontSize: 11, color: '#94a3b8' }}>
+            <label style={{ fontSize: 11, color: 'var(--text-dim)' }}>
               VPN
               <input
                 type="number"
@@ -1006,7 +1370,7 @@ export function MemoryVirtualizationLab({
                 style={{ width: 64, marginLeft: 4 }}
               />
             </label>
-            <label style={{ fontSize: 11, color: '#94a3b8' }}>
+            <label style={{ fontSize: 11, color: 'var(--text-dim)' }}>
               GPFN
               <input
                 type="number"
@@ -1016,7 +1380,7 @@ export function MemoryVirtualizationLab({
                 style={{ width: 68, marginLeft: 4 }}
               />
             </label>
-            <label style={{ fontSize: 11, color: '#94a3b8' }}>
+            <label style={{ fontSize: 11, color: 'var(--text-dim)' }}>
               HPFN
               <input
                 type="number"
@@ -1026,7 +1390,7 @@ export function MemoryVirtualizationLab({
                 style={{ width: 72, marginLeft: 4 }}
               />
             </label>
-            <label style={{ fontSize: 11, color: '#cbd5e1', display: 'flex', alignItems: 'center', gap: 4 }}>
+            <label style={{ fontSize: 11, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: 4 }}>
               <input
                 type="checkbox"
                 checked={mapValid}
@@ -1034,7 +1398,7 @@ export function MemoryVirtualizationLab({
               />
               Guest Valid
             </label>
-            <label style={{ fontSize: 11, color: '#cbd5e1', display: 'flex', alignItems: 'center', gap: 4 }}>
+            <label style={{ fontSize: 11, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: 4 }}>
               <input
                 type="checkbox"
                 checked={mapEptValid}
@@ -1042,13 +1406,53 @@ export function MemoryVirtualizationLab({
               />
               EPT Valid
             </label>
-            <label style={{ fontSize: 11, color: '#cbd5e1', display: 'flex', alignItems: 'center', gap: 4 }}>
+            <label style={{ fontSize: 11, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: 4 }}>
+              <input
+                type="checkbox"
+                checked={mapRead}
+                onChange={(e) => setMapRead(e.target.checked)}
+              />
+              Guest R
+            </label>
+            <label style={{ fontSize: 11, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: 4 }}>
               <input
                 type="checkbox"
                 checked={mapWrite}
                 onChange={(e) => setMapWrite(e.target.checked)}
               />
-              Writable
+              Guest W
+            </label>
+            <label style={{ fontSize: 11, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: 4 }}>
+              <input
+                type="checkbox"
+                checked={mapExecute}
+                onChange={(e) => setMapExecute(e.target.checked)}
+              />
+              Guest X
+            </label>
+            <label style={{ fontSize: 11, color: 'var(--cyan)', display: 'flex', alignItems: 'center', gap: 4 }}>
+              <input
+                type="checkbox"
+                checked={mapEptRead}
+                onChange={(e) => setMapEptRead(e.target.checked)}
+              />
+              EPT R
+            </label>
+            <label style={{ fontSize: 11, color: 'var(--cyan)', display: 'flex', alignItems: 'center', gap: 4 }}>
+              <input
+                type="checkbox"
+                checked={mapEptWrite}
+                onChange={(e) => setMapEptWrite(e.target.checked)}
+              />
+              EPT W
+            </label>
+            <label style={{ fontSize: 11, color: 'var(--cyan)', display: 'flex', alignItems: 'center', gap: 4 }}>
+              <input
+                type="checkbox"
+                checked={mapEptExecute}
+                onChange={(e) => setMapEptExecute(e.target.checked)}
+              />
+              EPT X
             </label>
             <button
               type="button"
@@ -1111,6 +1515,8 @@ export function MemoryVirtualizationLab({
           </div>
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 }

@@ -852,6 +852,7 @@ function CinematicIntro3DScene({
 
 export function LaunchSequence({ onComplete }: { onComplete: () => void }) {
   const link = useEngine((s) => s.link);
+  const snap = useEngine((s) => s.snapshot);
   const timelineRef = useRef<number>(0);
   const completedRef = useRef<boolean>(false);
   const soundRef = useRef<IntroSoundController | null>(null);
@@ -1208,7 +1209,11 @@ export function LaunchSequence({ onComplete }: { onComplete: () => void }) {
               <div className="init-panel-footer mono">
                 <span>ENGINE LINK: {link.toUpperCase()}</span>
                 <span>·</span>
-                <span>2 HOSTS · 8 CORES · 4 VMs (SIMULATED)</span>
+                <span>
+                  {snap
+                    ? `${snap.hosts.length} HOSTS · ${snap.hosts.reduce((acc, h) => acc + h.cores.length, 0)} CORES · ${snap.vms.length} VMs (SIMULATED)`
+                    : 'ENGINE STANDBY · AWAITING TOPOLOGY'}
+                </span>
               </div>
             </div>
           </motion.div>
